@@ -44,10 +44,15 @@ def c02_bundle(ctx):
         if tgt.get("mode") != "production":
             problems.append("%s: mode must be production" % t)
         ra = tgt.get("run_as", {})
-        if not ra.get("service_principal_name"):
+        if (ctx.get("meta") or {}).get("kind") == "app":
+            # Databricks apps cannot use run_as: the app is owned by whoever deploys it,
+            # so CI must sign in as the domain service principal (GitHub OIDC).
+            if ra:
+                problems.append("%s: apps do not support run_as; deploy from CI as the service principal" % t)
+        elif not ra.get("service_principal_name"):
             problems.append("%s: run_as must be a service principal, not a person" % t)
     return Result("C02", "Bundle deploys as a service principal in production mode", "error", not problems, "; ".join(problems),
-                  "Use the platform template: it sets both targets, production mode and run_as.")
+                  "Use the platform template: it sets both targets and production mode, and run_as for jobs and dashboards. Apps are deployed by CI signing in as the service principal.")
 
 
 def c03_secrets(ctx):

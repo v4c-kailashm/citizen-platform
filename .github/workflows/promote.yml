@@ -1,0 +1,103 @@
+# Reusable workflow. Domain repos call it pinned to a tag:
+#   uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v1
+# Auth: GitHub OIDC to a Databricks service principal (federation policy). No stored Databricks token.
+name: promote
+on:
+  workflow_call:
+    inputs:
+      host: {type: string, required: true}
+      client_id_stg: {type: string, required: true}
+      client_id_prod: {type: string, required: true}
+    secrets:
+      PLATFORM_DEPLOY_KEY: {required: true}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: v4c-kailashm/citizen-platform
+          ref: v1
+          path: platform
+          ssh-key: ${{ secrets.PLATFORM_DEPLOY_KEY }}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install pyyaml sqlglot
+      - uses: databricks/setup-cli@main
+      - name: Standards checks and bundle validate, every asset
+        run: |
+          fail=0
+          for d in $(find . -name asset.yml -not -path './platform/*' -exec dirname {} \;); do
+            python platform/run_checks.py "$d" || fail=1
+            (cd "$d" && databricks bundle validate -t staging) || fail=1
+          done
+          exit $fail
+        env:
+          DATABRICKS_AUTH_TYPE: github-oidc
+          DATABRICKS_HOST: ${{ inputs.host }}
+          DATABRICKS_CLIENT_ID: ${{ inputs.client_id_stg }}
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  staging:
+    needs: checks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: v4c-kailashm/citizen-platform
+          ref: v1
+          path: platform
+          ssh-key: ${{ secrets.PLATFORM_DEPLOY_KEY }}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install pyyaml databricks-sdk
+      - uses: databricks/setup-cli@main
+      - name: Deploy to Citizen Staging and smoke test
+        run: |
+          for d in $(find . -name asset.yml -not -path './platform/*' -exec dirname {} \;); do
+            (cd "$d" && databricks bundle deploy -t staging)
+            python platform/smoke/run_smoke.py "$d" staging
+          done
+        env:
+          DATABRICKS_AUTH_TYPE: github-oidc
+          DATABRICKS_HOST: ${{ inputs.host }}
+          DATABRICKS_CLIENT_ID: ${{ inputs.client_id_stg }}
+
+  prod:
+    needs: staging
+    runs-on: ubuntu-latest
+    environment: prod        # required reviewer = domain lead
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: v4c-kailashm/citizen-platform
+          ref: v1
+          path: platform
+          ssh-key: ${{ secrets.PLATFORM_DEPLOY_KEY }}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install pyyaml databricks-sdk
+      - uses: databricks/setup-cli@main
+      - name: Deploy to Citizen Prod and smoke test
+        run: |
+          for d in $(find . -name asset.yml -not -path './platform/*' -exec dirname {} \;); do
+            (cd "$d" && databricks bundle deploy -t prod)
+            python platform/smoke/run_smoke.py "$d" prod
+          done
+        env:
+          DATABRICKS_AUTH_TYPE: github-oidc
+          DATABRICKS_HOST: ${{ inputs.host }}
+          DATABRICKS_CLIENT_ID: ${{ inputs.client_id_prod }}

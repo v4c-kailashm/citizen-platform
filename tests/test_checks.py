@@ -42,6 +42,15 @@ class Checks(unittest.TestCase):
         _, results = run_all(tmp)
         self.assertEqual({r.id for r in results if not r.ok}, {"C07", "C08"})
 
+    def test_cross_domain_read_is_blocked(self):
+        import shutil, tempfile
+        tmp = Path(tempfile.mkdtemp()) / "asset"
+        shutil.copytree(SAMPLES / "good_app", tmp)
+        y = tmp / "src" / "app.yaml"
+        y.write_text(y.read_text(encoding="utf-8") + "  - name: OTHER" + chr(10) + "    value: gold.hr.salary" + chr(10), encoding="utf-8")
+        _, results = run_all(tmp)
+        self.assertEqual({r.id for r in results if not r.ok and r.level == "error"}, {"C09"})
+
 
 if __name__ == "__main__":
     unittest.main()

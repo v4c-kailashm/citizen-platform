@@ -125,6 +125,29 @@ def c08_audiences(ctx):
                   "Give staging its own audience (the builders' group); production viewers come only through the consumer group.")
 
 
+TABLE_REF = re.compile(r"\b([a-z][a-z0-9_]*)\.([a-z][a-z0-9_]*)\.([a-z][a-z0-9_]*)\b")
+
+
+def c09_domain_data(ctx):
+    """An asset reads only its own domain's gold schema (gold.<domain>.*), plus tables the data steward approved in asset.yml."""
+    dom = ctx["meta"].get("domain")
+    approved = set(ctx["meta"].get("approved_sources") or [])
+    gold = set(ctx["policy"].get("gold_catalogs", []))
+    hits = []
+    for p in text_files(ctx["asset"]):
+        if p.name in ("asset.yml", "databricks.yml") or p.suffix.lower() in (".md", ".txt"):
+            continue
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        for m in TABLE_REF.finditer(text):
+            cat, sch, tbl = m.groups()
+            ref = "%s.%s.%s" % (cat, sch, tbl)
+            if cat in gold and sch != dom and ref not in approved:
+                hits.append("%s reads %s, which belongs to the %s domain" % (p.relative_to(ctx["asset"]).as_posix(), ref, sch))
+    hits = sorted(set(hits))
+    return Result("C09", "Reads only its own domain's data, or data the steward approved", "error", not hits, "; ".join(hits[:3]),
+                  "Ask the data steward to approve the table, then list it under approved_sources in asset.yml.")
+
+
 def _walk(d):
     if isinstance(d, dict):
         for k, v in d.items():
@@ -135,4 +158,4 @@ def _walk(d):
             yield from _walk(i)
 
 
-COMMON = [c01_metadata, c02_bundle, c03_secrets, c04_personal, c05_permissions, c06_embed, c07_paths, c08_audiences]
+COMMON = [c01_metadata, c02_bundle, c03_secrets, c04_personal, c05_permissions, c06_embed, c07_paths, c08_audiences, c09_domain_data]

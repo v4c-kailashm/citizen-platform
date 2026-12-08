@@ -4,6 +4,7 @@ import yaml
 from .common import COMMON
 from .dashboard import DASHBOARD
 from .app import APP
+from . import sensitivity
 
 PLATFORM = Path(__file__).resolve().parent.parent
 
@@ -14,7 +15,7 @@ def build_context(asset):
     bundle = yaml.safe_load((asset / "databricks.yml").read_text(encoding="utf-8")) if (asset / "databricks.yml").exists() else {}
     resources = [yaml.safe_load(p.read_text(encoding="utf-8")) or {} for p in sorted((asset / "resources").glob("*.yml"))]
     pol = json.loads((PLATFORM / "policy" / "allowed_sources.json").read_text(encoding="utf-8"))
-    sens = json.loads((PLATFORM / "policy" / "column_sensitivity.json").read_text(encoding="utf-8"))
+    sens = sensitivity.load(PLATFORM, pol, bundle or {})
     return dict(asset=asset, meta=meta or {}, bundle=bundle or {}, resources=resources, policy=pol, sensitivity=sens)
 
 

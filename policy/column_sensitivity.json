@@ -1,5 +1,5 @@
 {
-  "_note": "Mock snapshot. In the platform this comes from Unity Catalog column tags (information_schema.column_tags).",
+  "_note": "Mock snapshot for local runs and unit tests only. CI reads the real Unity Catalog column tags (tag name: sensitivity).",
   "gold.accounting.dim_vendor": {"contact_email": "pii"},
   "gold.accounting.fct_invoice": {},
   "gold.fieldops.fct_field_order": {}

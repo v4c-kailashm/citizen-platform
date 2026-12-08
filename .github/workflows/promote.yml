@@ -28,7 +28,7 @@ jobs:
           ssh-key: ${{ secrets.PLATFORM_DEPLOY_KEY }}
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install pyyaml sqlglot
+      - run: pip install pyyaml sqlglot databricks-sdk
       - uses: databricks/setup-cli@main
         with: {version: 0.298.0}   # pinned: CI and developer machines must write and read the same bundle state
       - name: Standards checks and bundle validate, every asset
@@ -40,6 +40,7 @@ jobs:
           done
           exit $fail
         env:
+          SENSITIVITY_SOURCE: unity-catalog   # read real column tags; never the mock file
           DATABRICKS_HOST: ${{ inputs.host }}
           DATABRICKS_CLIENT_ID: ${{ inputs.client_id_stg }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET_STG }}

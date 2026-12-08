@@ -1,6 +1,8 @@
 # Reusable workflow. Domain repos call it pinned to a tag:
 #   uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v1
-# Auth: GitHub OIDC to a Databricks service principal (federation policy). No stored Databricks token.
+# Auth in this demo: OAuth client secret of the domain service principal (secrets: inherit; the prod secret
+# lives in the gated 'prod' environment). TARGET design: GitHub OIDC with a federation policy, so no stored secret.
+# The free demo workspace has no account console, so federation could not be set up here.
 name: promote
 on:
   workflow_call:
@@ -8,11 +10,8 @@ on:
       host: {type: string, required: true}
       client_id_stg: {type: string, required: true}
       client_id_prod: {type: string, required: true}
-    secrets:
-      PLATFORM_DEPLOY_KEY: {required: true}
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
@@ -39,9 +38,9 @@ jobs:
           done
           exit $fail
         env:
-          DATABRICKS_AUTH_TYPE: github-oidc
           DATABRICKS_HOST: ${{ inputs.host }}
           DATABRICKS_CLIENT_ID: ${{ inputs.client_id_stg }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET_STG }}
       - name: Secret scan
         uses: gitleaks/gitleaks-action@v2
         env:
@@ -71,9 +70,9 @@ jobs:
             python platform/smoke/run_smoke.py "$d" staging
           done
         env:
-          DATABRICKS_AUTH_TYPE: github-oidc
           DATABRICKS_HOST: ${{ inputs.host }}
           DATABRICKS_CLIENT_ID: ${{ inputs.client_id_stg }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET_STG }}
 
   prod:
     needs: staging
@@ -98,6 +97,6 @@ jobs:
             python platform/smoke/run_smoke.py "$d" prod
           done
         env:
-          DATABRICKS_AUTH_TYPE: github-oidc
           DATABRICKS_HOST: ${{ inputs.host }}
           DATABRICKS_CLIENT_ID: ${{ inputs.client_id_prod }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET_PROD }}

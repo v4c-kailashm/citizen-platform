@@ -12,7 +12,7 @@ targets:
     mode: production
     workspace:
       host: https://adb-STAGING-PLACEHOLDER.azuredatabricks.net
-      root_path: /Workspace/citizen/accounting/${bundle.name}/staging
+      root_path: /Workspace/citizen/accounting/staging/${bundle.name}
     variables:
       warehouse_id: STAGING-WAREHOUSE-ID
       citizen_catalog: citizen_stg_accounting
@@ -20,7 +20,7 @@ targets:
     mode: production
     workspace:
       host: https://adb-PROD-PLACEHOLDER.azuredatabricks.net
-      root_path: /Workspace/citizen/accounting/${bundle.name}/prod
+      root_path: /Workspace/citizen/accounting/prod/${bundle.name}
     variables:
       warehouse_id: PROD-WAREHOUSE-ID
       citizen_catalog: citizen_prod_accounting

@@ -82,7 +82,7 @@ def c04_personal(ctx):
 
 def c05_permissions(ctx):
     bad = []
-    for res in ctx["resources"]:
+    for res in list(ctx["resources"]) + [ctx["bundle"]]:
         for key, val in _walk(res):
             if key == "permissions" and isinstance(val, list):
                 for perm in val:
@@ -93,11 +93,36 @@ def c05_permissions(ctx):
 
 
 def c06_embed(ctx):
-    on = [k for res in ctx["resources"] for k, v in _walk(res) if k == "embed_credentials" and v is True]
+    on = [k for res in list(ctx["resources"]) + [ctx["bundle"]] for k, v in _walk(res) if k == "embed_credentials" and v is True]
     ok = not on or bool(ctx["meta"].get("approved_embed_credentials"))
     return Result("C06", "Viewers use their own permissions", "error", ok,
                   "" if ok else "embed_credentials is true: every viewer would see data as the publisher",
                   "Set embed_credentials to false so row filters and masks apply to each viewer.")
+
+
+def c07_paths(ctx):
+    """Each target deploys under /Workspace/citizen/<domain>/<staging|prod>/<bundle>, so a service principal only reaches its own environment."""
+    dom, name = ctx["meta"].get("domain"), (ctx["bundle"].get("bundle") or {}).get("name")
+    problems = []
+    for t in ("staging", "prod"):
+        rp = ((ctx["bundle"].get("targets") or {}).get(t) or {}).get("workspace", {}).get("root_path", "")
+        want = "/Workspace/citizen/%s/%s/%s" % (dom, t, "${bundle.name}")
+        if rp != want and rp != "/Workspace/citizen/%s/%s/%s" % (dom, t, name):
+            problems.append("%s deploys to %s, expected %s" % (t, rp or "(not set)", want))
+    return Result("C07", "Each target deploys under its own domain and environment folder", "error", not problems, "; ".join(problems),
+                  "Set root_path: /Workspace/citizen/<domain>/<staging|prod>/${bundle.name} for each target.")
+
+
+def c08_audiences(ctx):
+    """Staging must not be shared with the production consumer groups."""
+    targets = ctx["bundle"].get("targets") or {}
+    def groups(t):
+        return {perm.get("group_name") for k, val in _walk(targets.get(t) or {}) if k == "permissions" and isinstance(val, list)
+                for perm in val if perm.get("group_name")}
+    shared = groups("staging") & groups("prod")
+    return Result("C08", "Staging is not shared with production consumers", "error", not shared,
+                  "both targets share: %s" % ", ".join(sorted(shared)) if shared else "",
+                  "Give staging its own audience (the builders' group); production viewers come only through the consumer group.")
 
 
 def _walk(d):
@@ -110,4 +135,4 @@ def _walk(d):
             yield from _walk(i)
 
 
-COMMON = [c01_metadata, c02_bundle, c03_secrets, c04_personal, c05_permissions, c06_embed]
+COMMON = [c01_metadata, c02_bundle, c03_secrets, c04_personal, c05_permissions, c06_embed, c07_paths, c08_audiences]

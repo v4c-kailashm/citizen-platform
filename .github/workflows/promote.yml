@@ -30,6 +30,7 @@ jobs:
         with: {python-version: "3.12"}
       - run: pip install pyyaml sqlglot
       - uses: databricks/setup-cli@main
+        with: {version: 0.298.0}   # pinned: CI and developer machines must write and read the same bundle state
       - name: Standards checks and bundle validate, every asset
         run: |
           fail=0
@@ -64,6 +65,7 @@ jobs:
         with: {python-version: "3.12"}
       - run: pip install pyyaml databricks-sdk
       - uses: databricks/setup-cli@main
+        with: {version: 0.298.0}   # pinned: CI and developer machines must write and read the same bundle state
       - name: Deploy to Citizen Staging and smoke test
         run: |
           for d in $(find . -name asset.yml -not -path './platform/*' -exec dirname {} \;); do
@@ -91,6 +93,7 @@ jobs:
         with: {python-version: "3.12"}
       - run: pip install pyyaml databricks-sdk
       - uses: databricks/setup-cli@main
+        with: {version: 0.298.0}   # pinned: CI and developer machines must write and read the same bundle state
       - name: Deploy to Citizen Prod and smoke test
         run: |
           for d in $(find . -name asset.yml -not -path './platform/*' -exec dirname {} \;); do

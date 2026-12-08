@@ -29,6 +29,19 @@ class Checks(unittest.TestCase):
         self.assertEqual(failed("bad_app", "error"), {"C03", "C04", "C05", "A01", "A03"})
         self.assertEqual(failed("bad_app", "warn"), {"A02", "A04"})
 
+    def test_environment_isolation_checks(self):
+        import shutil, tempfile
+        tmp = Path(tempfile.mkdtemp()) / "asset"
+        shutil.copytree(SAMPLES / "good_dashboard", tmp)
+        b = tmp / "databricks.yml"
+        s = b.read_text(encoding="utf-8").replace("/Workspace/citizen/accounting/prod/", "/Workspace/citizen/accounting/")
+        nl = chr(10)
+        extra = "    mode: production" + nl + "    permissions:" + nl + "      - level: CAN_RUN" + nl + "        group_name: accounting-users" + nl
+        s = s.replace("    mode: production" + nl, extra)
+        b.write_text(s, encoding="utf-8")
+        _, results = run_all(tmp)
+        self.assertEqual({r.id for r in results if not r.ok}, {"C07", "C08"})
+
 
 if __name__ == "__main__":
     unittest.main()

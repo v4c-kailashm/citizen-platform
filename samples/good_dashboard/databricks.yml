@@ -12,7 +12,7 @@ targets:
     mode: production
     workspace:
       host: https://adb-STAGING-PLACEHOLDER.azuredatabricks.net
-      root_path: /Workspace/citizen/accounting/${bundle.name}/staging
+      root_path: /Workspace/citizen/accounting/staging/${bundle.name}
     run_as:
       service_principal_name: "00000000-0000-0000-0000-00000000AAAA"   # sp-accounting-stg (placeholder id)
     variables:
@@ -22,7 +22,7 @@ targets:
     mode: production
     workspace:
       host: https://adb-PROD-PLACEHOLDER.azuredatabricks.net
-      root_path: /Workspace/citizen/accounting/${bundle.name}/prod
+      root_path: /Workspace/citizen/accounting/prod/${bundle.name}
     run_as:
       service_principal_name: "00000000-0000-0000-0000-00000000BBBB"   # sp-accounting-prod (placeholder id)
     variables:

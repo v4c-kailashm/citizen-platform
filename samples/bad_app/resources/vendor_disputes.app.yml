@@ -1,0 +1,11 @@
+resources:
+  apps:
+    vendor_disputes:
+      name: vendor-disputes
+      source_code_path: ../src
+      user_api_scopes:
+        - sql
+        - files.files
+      permissions:
+        - level: CAN_USE
+          user_name: someone@example.com

@@ -1,0 +1,29 @@
+{
+  "datasets": [
+    {
+      "name": "ds0",
+      "displayName": "Dataset 1",
+      "queryLines": [
+        "-- token for the old script: dapi0123456789abcdef0123456789abcdef",
+        "SELECT v.vendor_name, v.contact_email, i.invoice_id, i.amount_open",
+        "FROM gold.accounting.fct_invoice i",
+        "JOIN gold.accounting.dim_vendor v ON i.vendor_id = v.vendor_id"
+      ]
+    },
+    {
+      "name": "ds1",
+      "displayName": "Dataset 2",
+      "queryLines": [
+        "SELECT * FROM sandbox_accounting.x.invoices_tmp t",
+        "JOIN hr_data.payroll.salary s ON t.owner = s.employee"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "page1",
+      "displayName": "AP ageing",
+      "layout": []
+    }
+  ]
+}

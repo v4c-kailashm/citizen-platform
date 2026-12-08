@@ -1,0 +1,12 @@
+resources:
+  dashboards:
+    ap_ageing:
+      display_name: "AP ageing"
+      file_path: ../src/ap_ageing.lvdash.json
+      warehouse_id: ${var.warehouse_id}
+      dataset_catalog: ${var.citizen_catalog}
+      dataset_schema: ap
+      embed_credentials: false
+      permissions:
+        - level: CAN_RUN
+          group_name: accounting-users

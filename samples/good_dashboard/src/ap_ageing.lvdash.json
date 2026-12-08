@@ -1,0 +1,31 @@
+{
+  "datasets": [
+    {
+      "name": "ds0",
+      "displayName": "Dataset 1",
+      "queryLines": [
+        "SELECT v.vendor_name, i.invoice_id, i.due_date, i.amount_open,",
+        "       DATEDIFF(current_date(), i.due_date) AS days_overdue",
+        "FROM gold.accounting.fct_invoice i",
+        "JOIN gold.accounting.dim_vendor v ON i.vendor_id = v.vendor_id",
+        "WHERE i.amount_open > 0"
+      ]
+    },
+    {
+      "name": "ds1",
+      "displayName": "Dataset 2",
+      "queryLines": [
+        "SELECT status, COUNT(*) AS disputes",
+        "FROM dispute_log",
+        "GROUP BY status"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "page1",
+      "displayName": "AP ageing",
+      "layout": []
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "_note": "Demo policy. In the real platform these names come from B&G's gold and silver catalogs.",
+  "gold_catalogs": ["gold"],
+  "silver_catalogs_need_de_signoff": ["silver_*"],
+  "own_catalog_patterns": ["citizen_stg_{domain}", "citizen_prod_{domain}"],
+  "allowed_app_scopes": ["sql", "iam.current-user:read"]
+}

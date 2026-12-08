@@ -1,0 +1,30 @@
+bundle:
+  name: ap-ageing
+include:
+  - resources/*.yml
+variables:
+  warehouse_id:
+    description: SQL warehouse for this target
+  citizen_catalog:
+    description: The domain catalog for this target
+targets:
+  staging:
+    mode: production
+    workspace:
+      host: https://adb-STAGING-PLACEHOLDER.azuredatabricks.net
+      root_path: /Workspace/citizen/accounting/${bundle.name}/staging
+    run_as:
+      service_principal_name: "00000000-0000-0000-0000-00000000AAAA"   # sp-accounting-stg (placeholder id)
+    variables:
+      warehouse_id: STAGING-WAREHOUSE-ID
+      citizen_catalog: citizen_stg_accounting
+  prod:
+    mode: production
+    workspace:
+      host: https://adb-PROD-PLACEHOLDER.azuredatabricks.net
+      root_path: /Workspace/citizen/accounting/${bundle.name}/prod
+    run_as:
+      service_principal_name: "00000000-0000-0000-0000-00000000BBBB"   # sp-accounting-prod (placeholder id)
+    variables:
+      warehouse_id: PROD-WAREHOUSE-ID
+      citizen_catalog: citizen_prod_accounting

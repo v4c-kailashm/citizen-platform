@@ -1,0 +1,7 @@
+owner: a.analyst
+backup: b.analyst
+domain: accounting
+tier: 1
+kind: app
+cost_tag: accounting-ap
+lakebase_data: start_empty

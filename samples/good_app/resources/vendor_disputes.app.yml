@@ -1,0 +1,15 @@
+resources:
+  apps:
+    vendor_disputes:
+      name: vendor-disputes
+      source_code_path: ../src
+      user_api_scopes:
+        - sql
+      resources:
+        - name: warehouse
+          sql_warehouse:
+            id: ${var.warehouse_id}
+            permission: CAN_USE
+      permissions:
+        - level: CAN_USE
+          group_name: accounting-users

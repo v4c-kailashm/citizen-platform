@@ -1,0 +1,108 @@
+"""Checks that apply to every asset type."""
+import re
+from pathlib import Path
+from .model import Result
+
+SECRET_PATTERNS = {
+    "Databricks personal access token": r"\bdapi[0-9a-f]{20,}\b",
+    "GitHub token": r"\bgh[pousr]_[A-Za-z0-9]{30,}\b",
+    "Azure storage key": r"AccountKey=[A-Za-z0-9+/=]{20,}",
+    "private key": r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    "hard-coded password or secret": r"(?i)(password|passwd|client_secret|api_key)\w*\s*[:=]\s*['\"]?[^\s'\"]{4,}",
+    "bearer token": r"\bBearer\s+[A-Za-z0-9._-]{25,}",
+}
+TEXT_SUFFIXES = {".json", ".yml", ".yaml", ".py", ".sql", ".txt", ".md", ".toml", ".cfg", ".env", ""}
+
+
+def text_files(asset: Path):
+    for p in sorted(asset.rglob("*")):
+        if p.is_file() and p.suffix.lower() in TEXT_SUFFIXES and ".git" not in p.parts:
+            yield p
+
+
+def c01_metadata(ctx):
+    need = ["owner", "backup", "domain", "tier", "kind", "cost_tag"]
+    m = ctx["meta"]
+    missing = [k for k in need if not m.get(k)]
+    problems = []
+    if missing:
+        problems.append("missing: " + ", ".join(missing))
+    if m.get("owner") and m.get("owner") == m.get("backup"):
+        problems.append("owner and backup are the same person")
+    return Result("C01", "Owner, backup and tags are named", "error", not problems, "; ".join(problems),
+                  "Fill in asset.yml. A backup keeps the asset supported if the owner is away.")
+
+
+def c02_bundle(ctx):
+    b, problems = ctx["bundle"], []
+    targets = (b or {}).get("targets", {})
+    for t in ("staging", "prod"):
+        if t not in targets:
+            problems.append("no '%s' target" % t)
+            continue
+        tgt = targets[t]
+        if tgt.get("mode") != "production":
+            problems.append("%s: mode must be production" % t)
+        ra = tgt.get("run_as", {})
+        if not ra.get("service_principal_name"):
+            problems.append("%s: run_as must be a service principal, not a person" % t)
+    return Result("C02", "Bundle deploys as a service principal in production mode", "error", not problems, "; ".join(problems),
+                  "Use the platform template: it sets both targets, production mode and run_as.")
+
+
+def c03_secrets(ctx):
+    hits = []
+    for p in text_files(ctx["asset"]):
+        for n, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
+            for name, pat in SECRET_PATTERNS.items():
+                if re.search(pat, line):
+                    hits.append("%s:%d looks like a %s" % (p.relative_to(ctx["asset"]).as_posix(), n, name))
+    return Result("C03", "No secrets in files", "error", not hits, "; ".join(hits[:4]),
+                  "Remove it, rotate the credential, and use a secret scope or an app resource instead.")
+
+
+def c04_personal(ctx):
+    hits = []
+    for p in text_files(ctx["asset"]):
+        if p.name == "asset.yml":
+            continue
+        for n, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
+            if re.search(r"/(Workspace/)?Users/[^/\s\"']+", line):
+                hits.append("%s:%d personal workspace path" % (p.relative_to(ctx["asset"]).as_posix(), n))
+            if re.search(r"\bsandbox_[a-z0-9_]+\.", line):
+                hits.append("%s:%d refers to a sandbox catalog or schema" % (p.relative_to(ctx["asset"]).as_posix(), n))
+    return Result("C04", "Nothing points at personal or sandbox objects", "error", not hits, "; ".join(hits[:4]),
+                  "Use your domain's citizen catalog or certified gold. Sandbox schemas are not available in production.")
+
+
+def c05_permissions(ctx):
+    bad = []
+    for res in ctx["resources"]:
+        for key, val in _walk(res):
+            if key == "permissions" and isinstance(val, list):
+                for perm in val:
+                    if perm.get("user_name"):
+                        bad.append("%s is granted to a person (%s)" % (perm.get("level"), perm["user_name"]))
+    return Result("C05", "Access is granted to groups, not people", "error", not bad, "; ".join(bad),
+                  "Share with the domain's Entra consumer group (e.g. accounting-users).")
+
+
+def c06_embed(ctx):
+    on = [k for res in ctx["resources"] for k, v in _walk(res) if k == "embed_credentials" and v is True]
+    ok = not on or bool(ctx["meta"].get("approved_embed_credentials"))
+    return Result("C06", "Viewers use their own permissions", "error", ok,
+                  "" if ok else "embed_credentials is true: every viewer would see data as the publisher",
+                  "Set embed_credentials to false so row filters and masks apply to each viewer.")
+
+
+def _walk(d):
+    if isinstance(d, dict):
+        for k, v in d.items():
+            yield k, v
+            yield from _walk(v)
+    elif isinstance(d, list):
+        for i in d:
+            yield from _walk(i)
+
+
+COMMON = [c01_metadata, c02_bundle, c03_secrets, c04_personal, c05_permissions, c06_embed]

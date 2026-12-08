@@ -1,0 +1,6 @@
+{
+  "_note": "Mock snapshot. In the platform this comes from Unity Catalog column tags (information_schema.column_tags).",
+  "gold.accounting.dim_vendor": {"contact_email": "pii"},
+  "gold.accounting.fct_invoice": {},
+  "gold.fieldops.fct_field_order": {}
+}

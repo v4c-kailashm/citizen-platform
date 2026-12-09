@@ -279,8 +279,9 @@ def project_assets(w, dom, project):
             t = o.object_type.value if o.object_type else ''
             if t == 'DASHBOARD' and o.resource_id:
                 out.append(dict(kind='dashboard', id=o.path, name=o.path.rsplit('/', 1)[-1].replace('.lvdash.json', '')))
-            elif t == 'DIRECTORY' and o.path.rstrip('/').endswith('/transformations'):
-                src = o.path.rsplit('/', 1)[0]
+            elif t == 'FILE' and '/transformations/' in o.path:
+                # a recursive listing yields files only, never directories: a pipeline is the folder above transformations/
+                src = o.path.split('/transformations/')[0]
                 out.append(dict(kind='pipeline', id=src, name=src.rsplit('/', 1)[-1]))
     except Exception:
         pass

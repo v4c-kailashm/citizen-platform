@@ -44,7 +44,8 @@ class Projects(unittest.TestCase):
 
     def test_membership(self):
         folder = [obj("/Projects/fieldops/project-a/Sales.lvdash.json", "DASHBOARD"),
-                  obj("/Projects/fieldops/project-a/etl/transformations", "DIRECTORY"),
+                  obj("/Projects/fieldops/project-a/etl/transformations/clean.sql", "FILE"),
+                  obj("/Projects/fieldops/project-a/etl/transformations/load.py", "FILE"),
                   obj("/Projects/fieldops/project-a/notes", "NOTEBOOK")]
         w = FakeW(folder, [app_("project-a-orders"), app_("other-app"), app_("project-ab-x")],
                   [job(1, "nightly", {"project": "project-a"}), job(2, "project-a-refresh"), job(3, "unrelated"), job(4, "x", {"project": "b"})])

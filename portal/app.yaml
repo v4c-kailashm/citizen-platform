@@ -1,0 +1,10 @@
+command: ["python", "app.py"]
+env:
+  - name: DATABRICKS_WAREHOUSE_ID
+    valueFrom: warehouse
+  - name: GITHUB_TOKEN
+    valueFrom: github-token
+  - name: STAGING_HOST
+    value: "https://dbc-1e7c50c9-d097.cloud.databricks.com"   # staging workspace 7474653842584905
+  - name: PROD_HOST
+    value: "https://dbc-a0d6d1a5-df08.cloud.databricks.com"   # prod workspace 7474655549345102

@@ -1,11 +1,36 @@
 # citizen-platform
 
-DE-owned rules for promoting citizen-built assets: the standards checks, the policy files they read, and (next) the reusable GitHub workflow that domain repos call.
-Elevate demo; synthetic data only.
+The one repo for the citizen-developer promotion platform (Elevate demo, synthetic data only).
 
-- `checks/` and `run_checks.py`: the standards checks (C01-C06 all assets, D01-D06 dashboards, A01-A05 apps)
-- `policy/`: approved source catalogs, approved app scopes, column sensitivity (mock of Unity Catalog tags)
-- `samples/`: one good and one bad example of a dashboard and an app, used by the tests
-- `tests/`: `python -m unittest tests.test_checks`
+| Folder | What it is |
+|---|---|
+| `checks/`, `run_checks.py`, `policy/` | Standards checks: C01-C09 all assets, D01-D06 dashboards, A01-A05 apps, J01-J05 jobs, P01-P05 pipelines |
+| `.github/workflows/promote.yml` | Reusable workflow the domain repos call, pinned to a tag (`@v2`) |
+| `.github/workflows/test.yml` | Runs the unit tests on every push and pull request |
+| `portal/` | Promote portal v2 (Databricks App in the sandbox workspace): one pull request per project, releases and rollback |
+| `smoke/` | Smoke test run after each deploy |
+| `samples/`, `tests/` | Good and bad examples the tests use: `python -m unittest discover -s tests` |
 
-Domains use a pinned version of this repo, so they cannot weaken the checks.
+## Environments
+
+| | Workspace | Catalogs | Service principals |
+|---|---|---|---|
+| Sandbox | 7474659227995815 | `sandbox_<domain>` | builder groups `sbx-<domain>` |
+| Staging | 7474653842584905 | `staging_<domain>` | `sp-<domain>-stg` |
+| Prod | 7474655549345102 | `prod_<domain>` | `sp-<domain>-prod` |
+
+## How a domain repo calls the workflow
+
+```yaml
+jobs:
+  promote:
+    uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v2
+    with:
+      host_stg: ${{ vars.DATABRICKS_HOST_STG }}
+      host_prod: ${{ vars.DATABRICKS_HOST_PROD }}
+      client_id_stg: ${{ vars.CLIENT_ID_STG }}
+      client_id_prod: ${{ vars.CLIENT_ID_PROD }}
+    secrets: inherit
+```
+
+Domains use a pinned tag, so they cannot weaken the checks. Release a change by merging to `main` and moving to a new tag.

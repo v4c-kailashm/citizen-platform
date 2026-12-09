@@ -1,7 +1,7 @@
 {
-  "_note": "Demo policy. In the real platform these names come from B&G's gold and silver catalogs.",
+  "_note": "Demo policy (v2). In the real platform these names come from B&G's gold and silver catalogs. v2 layout: sandbox_<domain> is the builder dev catalog in the builder workspace; staging_<domain> lives on the staging workspace and prod_<domain> on the prod workspace.",
   "gold_catalogs": ["gold"],
   "silver_catalogs_need_de_signoff": ["silver_*"],
-  "own_catalog_patterns": ["citizen_stg_{domain}", "citizen_prod_{domain}"],
+  "own_catalog_patterns": ["staging_{domain}", "prod_{domain}", "sandbox_{domain}"],
   "allowed_app_scopes": ["sql", "iam.current-user:read"]
 }

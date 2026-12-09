@@ -1,7 +1,7 @@
 from flask import Flask
 
 app = Flask(__name__)
-ORDERS = "sandbox_accounting.x.orders"
+ORDERS = "sandbox_fieldops.x.orders"
 DB_PASSWORD = "hunter2hunter2"
 VENDORS = "gold.accounting.dim_vendor"
 

@@ -91,14 +91,16 @@ def d02_sources(ctx):
                 continue
             if any(fnmatch.fnmatch(cat, p) for p in pol["silver_catalogs_need_de_signoff"]):
                 notes.append("%s reads silver table %s.%s.%s (needs DE sign-off)" % (name, cat, t.db, t.name))
+            elif cat == "sandbox_%s" % ctx["meta"].get("domain", ""):
+                continue  # v2: the builder's own sandbox_<domain> catalog is an approved read source
             elif cat.startswith("sandbox"):
-                problems.append("%s reads sandbox object %s.%s.%s" % (name, cat, t.db, t.name))
+                problems.append("%s reads another domain's sandbox object %s.%s.%s" % (name, cat, t.db, t.name))
             else:
                 problems.append("%s reads %s.%s.%s, which is not an approved source" % (name, cat, t.db, t.name))
     ok = not problems
     detail = "; ".join(problems + notes)
     return Result("D02", "Reads only approved data", "error", ok, detail,
-                  "Read certified gold or your own citizen catalog. For a new silver table, ask DE to approve it first.")
+                  "Read certified gold, your sandbox_<domain> catalog in the builder workspace, or your staging_<domain>/prod_<domain> catalog. For a new silver table, ask DE to approve it first.")
 
 
 def d03_sensitive(ctx):
@@ -142,13 +144,14 @@ def d05_warehouse(ctx):
 def d06_catalog_per_target(ctx):
     domain, problems = ctx["meta"].get("domain", ""), []
     res = _dash_resource(ctx)
-    want = {"staging": "citizen_stg_%s" % domain, "prod": "citizen_prod_%s" % domain}
+    # v2 layout: staging_<domain> on the staging workspace, prod_<domain> on the prod workspace
+    want = {"staging": "staging_%s" % domain, "prod": "prod_%s" % domain}
     for t, cat in want.items():
         got = _resolve(res.get("dataset_catalog"), t, ctx["bundle"])
         if got != cat:
             problems.append("%s uses catalog '%s', expected '%s'" % (t, got, cat))
     return Result("D06", "Each target uses its own domain catalog", "error", not problems, "; ".join(problems),
-                  "Set dataset_catalog: ${var.citizen_catalog} and give staging and prod their own value.")
+                  "Set dataset_catalog: ${var.citizen_catalog} and give staging and prod their own value: staging_<domain> and prod_<domain>.")
 
 
 DASHBOARD = [d01_valid, d02_sources, d03_sensitive, d04_star, d05_warehouse, d06_catalog_per_target]

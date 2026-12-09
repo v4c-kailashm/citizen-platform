@@ -4,7 +4,7 @@ resources:
       display_name: "AP ageing"
       file_path: ../src/ap_ageing.lvdash.json
       warehouse_id: 1234567890abcdef
-      dataset_catalog: citizen_prod_accounting
+      dataset_catalog: prod_accounting
       dataset_schema: ap
       embed_credentials: true
       permissions:

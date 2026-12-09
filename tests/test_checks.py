@@ -26,7 +26,7 @@ class Checks(unittest.TestCase):
         self.assertEqual(failed("bad_dashboard", "warn"), {"D04"})
 
     def test_bad_app_blocks_on_expected_checks(self):
-        self.assertEqual(failed("bad_app", "error"), {"C03", "C04", "C05", "A01", "A03"})
+        self.assertEqual(failed("bad_app", "error"), {"C03", "C04", "C05", "C10", "A01", "A03"})
         self.assertEqual(failed("bad_app", "warn"), {"A02", "A04"})
 
     def test_environment_isolation_checks(self):

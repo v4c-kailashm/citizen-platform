@@ -340,13 +340,14 @@ def _lakebase_vars(proj, env):
     return '      lakebase_branch: %s\n      lakebase_database: %s/databases/databricks-postgres\n' % (b, b)
 
 
-def build_project_bundle(dom, project, chosen, owner, backup):
-    '''chosen: list of (kind, asset_id). Returns (name, files dict, notes).'''
+def build_project_bundle(dom, project, chosen, owner, backup, tester=''):
+    '''chosen: list of (kind, asset_id). Returns (name, files dict, notes).
+    tester: the colleague who tries the asset in staging and signs off (required, and not the owner, for apps, pipelines and jobs).'''
     c = DOMAINS[dom]
     name = slug(project)
     w = client()
-    files = {'asset.yml': ('owner: %s\nbackup: %s\ndomain: %s\ntier: 1\nkind: project\nproject: %s\ncost_tag: %s-%s\n'
-                           % (owner, backup, dom, project, dom, name)).encode()}
+    files = {'asset.yml': ('owner: %s\nbackup: %s\n%sdomain: %s\ntier: 1\nkind: project\nproject: %s\ncost_tag: %s-%s\n'
+                           % (owner, backup, ('tester: %s\n' % tester) if tester else '', dom, project, dom, name)).encode()}
     assets, res_files, notes = [], [], []
     for kind, aid in chosen:
         base = slug(aid if kind == 'app' else aid.rsplit('/', 1)[-1].split('.')[0] if kind == 'dashboard' else aid)
@@ -631,7 +632,8 @@ def _intake(w, dom):
     me = display_name(w)
     owner = request.form.get('owner') or me
     backup = request.form.get('backup_other', '').strip() or request.form.get('backup', '').strip()
-    return me, owner, backup
+    tester = request.form.get('tester_other', '').strip() or request.form.get('tester', '').strip()
+    return me, owner, backup, tester
 
 
 def _selected_assets():
@@ -655,14 +657,16 @@ def _promote_form(w, user, dom, c, action, project='', err=''):
         card.append('<p class=fail>%s</p>' % err)
     card.append('<form method=post><p>Project <select name=project><option value="">choose existing</option>%s</select> or new <input name=new_project placeholder=new_project_name></p>' % opts)
     card.append('<p>Owner <input name=owner> Backup <select name=backup>%s</select> or <input name=backup_other placeholder=type_a_name></p>' % bopts)
+    card.append('<p>Tester <select name=tester>%s</select> or <input name=tester_other placeholder=type_a_name> '
+                '<small>(required for apps, pipelines and jobs; not the owner. Tries it in staging and signs off.)</small></p>' % bopts)
     card.append('<table><tr><th>Type</th><th>Name</th><th>Promote</th></tr>%s</table>' % (rows or '<tr><td colspan=3>No assets found for your user in the Sandbox.</td></tr>'))
     card.append('<p><button class=btn>Run checks and open the pull request</button></p></form></div>')
     return ''.join(card)
 
 
 def _do_promote(w, user, dom, c, project, chosen, cur):
-    me, owner, backup = _intake(w, dom)
-    name, files, notes = build_project_bundle(dom, project, chosen, owner, backup or 'pending')
+    me, owner, backup, tester = _intake(w, dom)
+    name, files, notes = build_project_bundle(dom, project, chosen, owner, backup or 'pending', tester)
     existing = project_files(c['repo'], name)
     if existing:
         kept = {p: b for p, (b, _) in existing.items() if not p.startswith('src/')}

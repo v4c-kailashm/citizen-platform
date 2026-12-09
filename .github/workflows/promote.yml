@@ -65,6 +65,8 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: staging
+    outputs:
+      signoff: ${{ steps.need.outputs.signoff }}   # true when an app, pipeline or job needs a tester
     env:
       DATABRICKS_HOST: ${{ inputs.staging_host }}
     steps:
@@ -88,9 +90,24 @@ jobs:
         env:
           DATABRICKS_CLIENT_ID: ${{ inputs.staging_client_id }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_STAGING_SP_CLIENT_SECRET }}
+      - name: Does a tester need to sign off?
+        id: need
+        run: echo "signoff=$(PYTHONPATH=platform python platform/signoff_needed.py .)" >> "$GITHUB_OUTPUT"
+
+  # The tester (not the owner) tries the asset in Citizen Staging and approves this step. Only runs when the
+  # repo holds an app, pipeline or job; dashboards go straight to the production approval.
+  # The reviewer is set on the repo's 'staging-signoff' environment (required reviewers = the tester).
+  signoff:
+    needs: staging
+    if: needs.staging.outputs.signoff == 'true'
+    runs-on: ubuntu-latest
+    environment: staging-signoff
+    steps:
+      - run: echo "Tester signed off the staging deployment."
 
   prod:
-    needs: staging
+    needs: [staging, signoff]
+    if: ${{ !cancelled() && needs.staging.result == 'success' && (needs.signoff.result == 'success' || needs.signoff.result == 'skipped') }}
     runs-on: ubuntu-latest
     environment: prod        # required reviewer = domain lead
     env:

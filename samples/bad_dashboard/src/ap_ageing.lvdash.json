@@ -14,7 +14,7 @@
       "name": "ds1",
       "displayName": "Dataset 2",
       "queryLines": [
-        "SELECT * FROM sandbox_accounting.x.invoices_tmp t",
+        "SELECT * FROM sandbox_fieldops.x.invoices_tmp t",
         "JOIN hr_data.payroll.salary s ON t.owner = s.employee"
       ]
     }

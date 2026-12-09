@@ -15,7 +15,7 @@ targets:
       root_path: /Workspace/citizen/accounting/staging/${bundle.name}
     variables:
       warehouse_id: STAGING-WAREHOUSE-ID
-      citizen_catalog: citizen_stg_accounting
+      citizen_catalog: staging_accounting
   prod:
     mode: production
     workspace:
@@ -23,4 +23,4 @@ targets:
       root_path: /Workspace/citizen/accounting/prod/${bundle.name}
     variables:
       warehouse_id: PROD-WAREHOUSE-ID
-      citizen_catalog: citizen_prod_accounting
+      citizen_catalog: prod_accounting

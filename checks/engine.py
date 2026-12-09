@@ -4,6 +4,8 @@ import yaml
 from .common import COMMON
 from .dashboard import DASHBOARD
 from .app import APP
+from .pipeline import PIPELINE
+from .job import JOB
 from . import sensitivity
 
 PLATFORM = Path(__file__).resolve().parent.parent
@@ -27,6 +29,10 @@ def run_all(asset):
         checks += DASHBOARD
     elif kind == "app":
         checks += APP
+    elif kind == "pipeline":
+        checks += PIPELINE
+    elif kind == "job":
+        checks += JOB
     return ctx, [c(ctx) for c in checks]
 
 

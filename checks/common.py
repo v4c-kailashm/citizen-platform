@@ -67,6 +67,11 @@ def c03_secrets(ctx):
 
 
 def c04_personal(ctx):
+    """v2: the builder's OWN sandbox_<domain> catalog is the sanctioned dev catalog in the
+    builder workspace, so references to it pass. Personal workspace paths and OTHER
+    domains' sandbox catalogs still fail."""
+    dom = ctx["meta"].get("domain", "")
+    own_sandbox = re.compile(r"\bsandbox_%s\." % re.escape(dom)) if dom else None
     hits = []
     for p in text_files(ctx["asset"]):
         if p.name == "asset.yml":
@@ -74,10 +79,10 @@ def c04_personal(ctx):
         for n, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
             if re.search(r"/(Workspace/)?Users/[^/\s\"']+", line):
                 hits.append("%s:%d personal workspace path" % (p.relative_to(ctx["asset"]).as_posix(), n))
-            if re.search(r"\bsandbox_[a-z0-9_]+\.", line):
-                hits.append("%s:%d refers to a sandbox catalog or schema" % (p.relative_to(ctx["asset"]).as_posix(), n))
-    return Result("C04", "Nothing points at personal or sandbox objects", "error", not hits, "; ".join(hits[:4]),
-                  "Use your domain's citizen catalog or certified gold. Sandbox schemas are not available in production.")
+            if re.search(r"\bsandbox_[a-z0-9_]+\.", line) and not (own_sandbox and own_sandbox.search(line)):
+                hits.append("%s:%d refers to a sandbox catalog that is not sandbox_%s" % (p.relative_to(ctx["asset"]).as_posix(), n, dom or "<domain>"))
+    return Result("C04", "Nothing points at personal objects or other domains' sandboxes", "error", not hits, "; ".join(hits[:4]),
+                  "Use your own sandbox_<domain> catalog in the builder workspace; promoted bundles point at staging_<domain>/prod_<domain> per target, or certified gold.")
 
 
 def c05_permissions(ctx):

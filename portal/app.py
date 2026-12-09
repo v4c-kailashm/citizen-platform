@@ -1,0 +1,766 @@
+'''Promote portal v2: project-based promotion of a builder Sandbox assets.
+
+Tabs:
+  Provision         add a project name, see whether it already exists, and the
+                    catalog.schema it gets in sandbox, staging and prod.
+  Promote           pick the project and any number of Sandbox assets
+                    (dashboards, apps, jobs, pipelines) -> ONE pull request.
+  Promote a change  update the assets of an existing project.
+  Releases          open pull requests; DOMAIN LEADS approve (merge) here.
+  Status            projects in the repo and where each one stands.
+
+Identity: the signed-in builders token lists their own assets. GitHub uses the
+portal service-principal token (the GITHUB_TOKEN app resource): every domain
+promotes into ONE domain repo (v4c-kailashm/<domain>-assets). Builders are repo
+collaborators, so there is no per-user PAT and no github_users.json mapping.
+
+Layout: ONE folder per project in the domain repo. Catalogs per workspace are
+sandbox_<domain> (this sandbox workspace), staging_<domain> (staging workspace
+7474653842584905) and prod_<domain> (prod workspace 7474655549345102). The
+schema is the project name in every environment.
+
+Checks: citizen-platform @ v2 (staging_/prod_/sandbox_ naming, job and pipeline checks).
+'''
+import base64
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+
+import requests
+import yaml
+from flask import Flask, redirect, render_template_string, request
+from databricks.sdk import WorkspaceClient
+from databricks.sdk.core import Config
+from databricks.sdk.service.workspace import ExportFormat
+
+PLATFORM_ZIP = 'https://github.com/v4c-kailashm/citizen-platform/archive/refs/tags/v2.zip'
+HOST = 'https://dbc-bf541c80-c370.cloud.databricks.com'
+WAREHOUSES = {'staging': '155b39321ad3d9e8', 'prod': '8a837ab4a465d182'}   # one SQL warehouse per workspace
+DOMAIN_LEADS = {'vaishnavi.s.borkar@v4c.ai', 'kailash.s.malani@v4c.ai'}
+
+# The three environments. Staging and prod are separate workspaces; CI deploys
+# there with the domain service principals (CLIENT_ID_STG / CLIENT_ID_PROD).
+# Set STAGING_HOST / PROD_HOST in the app env once the workspace hosts are known.
+WORKSPACES = {
+    'sandbox': dict(host=HOST, ws_id=None, catalog='sandbox_{domain}'),
+    'staging': dict(host=os.environ.get('STAGING_HOST') or 'https://dbc-1e7c50c9-d097.cloud.databricks.com', ws_id='7474653842584905', catalog='staging_{domain}'),
+    'prod': dict(host=os.environ.get('PROD_HOST') or 'https://dbc-a0d6d1a5-df08.cloud.databricks.com', ws_id='7474655549345102', catalog='prod_{domain}'),
+}
+DOMAINS = {
+    'accounting': dict(repo='v4c-kailashm/accounting-assets', stg_sp='6a1c633d-47eb-4120-a989-0f65111a2ec8',
+                       prod_sp='3092236e-25d2-4341-9495-41ed96f0b23f', builders='sbx-accounting', consumers='accounting-users'),
+    'fieldops': dict(repo='v4c-kailashm/fieldops-assets', stg_sp='19ea7640-5ec2-4a69-8520-55bc03045306',
+                     prod_sp='52db7b9a-3728-4faa-ba32-b65625a02eb9', builders='sbx-fieldops', consumers='fieldops-users'),
+}
+
+PROMOTE_WORKFLOW = '''name: promote
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  promote:
+    uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v2
+    with:
+      host_stg: ${{ vars.DATABRICKS_HOST_STG || vars.DATABRICKS_HOST }}
+      host_prod: ${{ vars.DATABRICKS_HOST_PROD || vars.DATABRICKS_HOST }}
+      client_id_stg: ${{ vars.CLIENT_ID_STG }}
+      client_id_prod: ${{ vars.CLIENT_ID_PROD }}
+    secrets: inherit
+
+'''
+
+app = Flask(__name__)
+
+
+# ------------------------------------------------------------------ identity
+def client():
+    tok = request.headers.get('X-Forwarded-Access-Token')
+    if tok:
+        host = os.environ.get('DATABRICKS_HOST', HOST)
+        host = host if host.startswith('http') else 'https://' + host
+        return WorkspaceClient(config=Config(host=host, token=tok, auth_type='pat'))
+    return WorkspaceClient()
+
+
+def whoami(w):
+    me = w.current_user.me()
+    groups = [g.display for g in (me.groups or [])]
+    dom = next((d for d, c in DOMAINS.items() if c['builders'] in groups), None)
+    return me.user_name, dom
+
+
+def is_lead(user):
+    return (user or '').lower() in DOMAIN_LEADS
+
+
+def display_name(w):
+    me = w.current_user.me()
+    return me.display_name or (me.user_name or '').split('@')[0]
+
+
+def group_members(w, group, me_name):
+    try:
+        found = list(w.groups.list(filter='displayName eq "%s"' % group))
+        g = w.groups.get(found[0].id) if found else None
+        me = w.current_user.me()
+        return sorted({m.display for m in (g.members or []) if m.display and m.value != me.id and m.display != me.user_name})
+    except Exception:
+        return []
+
+
+def slug(s):
+    return re.sub(r'[^a-z0-9]+', '-', (s or '').lower()).strip('-')
+
+
+# ------------------------------------------------------------------ assets (all four kinds)
+def list_assets(w, user):
+    '''Everything the builder owns in the Sandbox: dashboards, apps, jobs, pipelines.
+    Dashboards/apps come from the builder token. Jobs and pipelines often need the
+    portal service principal (the builder token has no jobs scope, and the SDP list
+    API hides serverless pipelines), so both clients are tried per kind. Pipelines
+    are also discovered from the builder's pipeline source folders.'''
+    out = []
+
+    def add(kind, aid, name):
+        if all(not (o['kind'] == kind and o['name'].lower() == (name or '').lower()) for o in out):
+            out.append(dict(kind=kind, id=aid, name=name))
+
+    try:
+        for o in w.workspace.list('/Users/%s' % user):
+            if o.object_type and o.object_type.value == 'DASHBOARD' and o.resource_id:
+                add('dashboard', o.path, o.path.rsplit('/', 1)[-1].replace('.lvdash.json', ''))
+    except Exception:
+        pass
+    try:
+        for a in w.apps.list():
+            if a.creator == user and a.name not in ('promote-portal', 'promote-portal-v2') and not a.name.endswith(('-stg', '-prod')):
+                add('app', a.name, a.name)
+    except Exception:
+        pass
+
+    # jobs: builder token first, then the portal service principal; the list item
+    # itself carries creator_user_name, so no per-job GET is needed here
+    job_rows = []
+    pipe_ids = []
+    for wc in (w, WorkspaceClient()):
+        if job_rows:
+            break
+        try:
+            for j in wc.jobs.list(limit=100, expand_tasks=True):
+                for t in (j.settings.tasks if j.settings else []) or []:
+                    pt = getattr(t, 'pipeline_task', None)
+                    if pt and pt.pipeline_id and pt.pipeline_id not in pipe_ids:
+                        pipe_ids.append(pt.pipeline_id)
+                if (j.creator_user_name or '').lower() == (user or '').lower():
+                    job_rows.append((j.job_id, j.settings.name))
+        except Exception:
+            continue
+    for jid, nm in job_rows:
+        add('job', str(jid), nm)
+
+    # pipelines: list API (usually empty for serverless SDP), then ids referenced
+    # by jobs, then the builder's pipeline source folders
+    pipe_rows = []
+    for wc in (w, WorkspaceClient()):
+        if pipe_rows:
+            break
+        try:
+            for p in wc.pipelines.list_pipelines():
+                if (p.creator_user_name or '').lower() == (user or '').lower():
+                    pipe_rows.append((p.pipeline_id, p.name))
+        except Exception:
+            continue
+    for pid in pipe_ids:
+        if any(str(x[0]) == str(pid) for x in pipe_rows):
+            continue
+        for wc in (w, WorkspaceClient()):
+            try:
+                spec = wc.pipelines.get(pid)
+                if (spec.creator_user_name or '').lower() == (user or '').lower():
+                    pipe_rows.append((pid, spec.name))
+                break
+            except Exception:
+                continue
+    try:
+        for o in w.workspace.list('/Users/%s' % user):
+            if not (o.object_type and o.object_type.value == 'DIRECTORY'):
+                continue
+            try:
+                kids = list(w.workspace.list(o.path))
+            except Exception:
+                continue
+            if any(k.object_type and k.object_type.value == 'DIRECTORY' and k.path.rstrip('/').endswith('/transformations') for k in kids):
+                if all(x[1].lower() != o.path.rsplit('/', 1)[-1].lower() for x in pipe_rows):
+                    pipe_rows.append((o.path, o.path.rsplit('/', 1)[-1]))
+    except Exception:
+        pass
+    for pid, nm in pipe_rows:
+        add('pipeline', str(pid), nm)
+    return sorted(out, key=lambda a: (a['kind'], a['name']))
+
+
+def _download(w, path, source=False):
+    if source:
+        with w.workspace.download(path, format=ExportFormat.SOURCE) as f:
+            return f.read()
+    with w.workspace.download(path) as f:
+        return f.read()
+
+
+def export_asset(w, kind, aid, key):
+    '''Export one asset. Returns (display, src_files, resource_yaml, warnings).'''
+    warns = []
+    if kind == 'dashboard':
+        display = aid.rsplit('/', 1)[-1].replace('.lvdash.json', '')
+        body = _download(w, aid, source=True)
+        res = ('resources:\n  dashboards:\n    %s:\n      display_name: "%s"\n      file_path: ../src/%s/%s.lvdash.json\n'
+               '      warehouse_id: ${var.warehouse_id}\n      dataset_catalog: ${var.citizen_catalog}\n'
+               '      dataset_schema: ${var.citizen_schema}\n      embed_credentials: false\n') % (key, display, key, key)
+        return display, {'%s/%s.lvdash.json' % (key, key): body}, res, warns
+    if kind == 'app':
+        a = w.apps.get(aid)
+        src = (a.active_deployment.source_code_path if a.active_deployment else None) or a.default_source_code_path
+        files = {}
+        for o in w.workspace.list(src, recursive=True):
+            if o.object_type and o.object_type.value == 'FILE' and '__pycache__' not in o.path:
+                files['%s/%s' % (key, o.path[len(src):].lstrip('/'))] = _download(w, o.path)
+        res = ('resources:\n  apps:\n    %s:\n      name: ${var.app_%s}\n      description: %s\n      source_code_path: ../src/%s\n'
+               '      resources:\n        - name: warehouse\n          sql_warehouse:\n            id: ${var.warehouse_id}\n            permission: CAN_USE\n') % (key, key, a.name, key)
+        return a.name, files, res, warns
+    if kind == 'pipeline':
+        if not str(aid).isdigit():
+            # serverless SDP pipelines are hidden from the list API, so standalone
+            # pipelines are identified by their source folder; export from disk
+            display = aid.rsplit('/', 1)[-1]
+            files, libs = {}, []
+            for o in w.workspace.list(aid, recursive=True):
+                if o.object_type and o.object_type.value == 'FILE' and o.path.endswith('.py'):
+                    fname = o.path.rsplit('/', 1)[-1]
+                    files['%s/%s' % (key, fname)] = _download(w, o.path, source=True)
+                    libs.append('        - notebook:\n            path: ../src/%s/%s\n' % (key, fname))
+            res = ('resources:\n  pipelines:\n    %s:\n      name: %s\n      catalog: ${var.citizen_catalog}\n      schema: ${var.citizen_schema}\n'
+                   '      libraries:\n%s') % (key, display, ''.join(libs) or '        []\n')
+            return display, files, res, ['pipeline id unknown (list API hides serverless pipelines); exported from the source folder %s' % aid]
+        try:
+            p = w.pipelines.get(int(aid))
+        except Exception:
+            p = WorkspaceClient().pipelines.get(int(aid))
+        display = p.name
+        files = {}
+        libs = []
+        for lib in (p.spec.libraries or []):
+            if lib.notebook and lib.notebook.path:
+                body = _download(w, lib.notebook.path, source=True)
+                fname = lib.notebook.path.rsplit('/', 1)[-1]
+                if not fname.endswith('.py'):
+                    fname += '.py'
+                files['%s/%s' % (key, fname)] = body
+                libs.append('        - notebook:\n            path: ../src/%s/%s\n' % (key, fname))
+            elif lib.file and lib.file.path:
+                body = _download(w, lib.file.path)
+                fname = lib.file.path.rsplit('/', 1)[-1]
+                files['%s/%s' % (key, fname)] = body
+                libs.append('        - file:\n            path: ../src/%s/%s\n' % (key, fname))
+        res = ('resources:\n  pipelines:\n    %s:\n      name: %s\n      catalog: ${var.citizen_catalog}\n      schema: ${var.citizen_schema}\n'
+               '      libraries:\n%s') % (key, display, ''.join(libs) or '        []\n')
+        if p.spec.catalog or p.spec.schema:
+            warns.append('pipeline currently targets %s.%s in the Sandbox; the promoted bundle points it at ${var.citizen_catalog}.${var.citizen_schema}' % (p.spec.catalog, p.spec.schema))
+        return display, files, res, warns
+    if kind == 'job':
+        try:
+            j = w.jobs.get(int(aid))
+        except Exception:
+            j = WorkspaceClient().jobs.get(int(aid))
+        display = j.settings.name
+        settings = j.settings.as_dict()
+        for t in settings.get('tasks', []):
+            pt = t.get('pipeline_task')
+            if pt and pt.get('pipeline_id'):
+                t['pipeline_task']['pipeline_id'] = '${resources.pipelines.pipeline_%s.id}' % pt['pipeline_id']
+                warns.append('job task %s references pipeline %s by id; the bundle rewrites it to the promoted pipeline resource. Promote that pipeline in the same project.' % (t.get('task_key'), pt['pipeline_id']))
+        body = yaml.safe_dump(settings, sort_keys=False, default_flow_style=False)
+        indented = '\n'.join('      ' + ln for ln in body.splitlines())
+        res = 'resources:\n  jobs:\n    %s:\n%s\n' % (key, indented)
+        return display, {}, res, warns
+    raise ValueError('unknown kind %s' % kind)
+
+
+# ------------------------------------------------------------------ project bundle
+def _target_perms(assets, group):
+    lines = []
+    for kind, _aid, key in assets:
+        if kind == 'dashboard':
+            lines += ['      dashboards:', '        %s:' % key, '          permissions:',
+                      '            - level: CAN_RUN', '              group_name: %s' % group]
+        elif kind == 'app':
+            lines += ['      apps:', '        %s:' % key, '          permissions:',
+                      '            - level: CAN_USE', '              group_name: %s' % group]
+    return ('    resources:\n' + '\n'.join(lines) + '\n') if lines else ''
+
+
+def _app_vars(assets):
+    defs, stg, prd = [], [], []
+    for kind, _aid, key in assets:
+        if kind == 'app':
+            defs.append('  app_%s:\n    description: App name for this target\n' % key)
+            stg.append('      app_%s: @PROJ@-%s-stg\n' % (key, key))
+            prd.append('      app_%s: @PROJ@-%s-prod\n' % (key, key))
+    return ''.join(defs), ''.join(stg), ''.join(prd)
+
+
+def build_project_bundle(dom, project, chosen, owner, backup):
+    '''chosen: list of (kind, asset_id). Returns (name, files dict, notes).'''
+    c = DOMAINS[dom]
+    name = slug(project)
+    w = client()
+    files = {'asset.yml': ('owner: %s\nbackup: %s\ndomain: %s\ntier: 1\nkind: project\nproject: %s\ncost_tag: %s-%s\n'
+                           % (owner, backup, dom, project, dom, name)).encode()}
+    assets, res_files, notes = [], [], []
+    for kind, aid in chosen:
+        base = slug(aid if kind == 'app' else aid.rsplit('/', 1)[-1].split('.')[0] if kind == 'dashboard' else aid)
+        key = {'job': 'job_%s' % base, 'pipeline': 'pipeline_%s' % base}.get(kind, base)
+        display, src, res, warns = export_asset(w, kind, aid, key)
+        notes += ['%s (%s): %s' % (display, kind, x) for x in warns]
+        assets.append((kind, aid, key))
+        files.update({'src/' + p: b for p, b in src.items()})
+        res_files.append((key, kind, res))
+    for key, kind, res in res_files:
+        files['resources/%s.%s.yml' % (key, kind)] = res.encode()
+    adefs, astg, aprd = _app_vars(assets)
+    astg = astg.replace('@PROJ@', name)
+    aprd = aprd.replace('@PROJ@', name)
+    tmpl = ('bundle:\n  name: @NAME@\ninclude:\n  - resources/*.yml\nvariables:\n'
+            '  warehouse_id:\n    description: SQL warehouse for this target\n'
+            '  citizen_catalog:\n    description: Domain catalog for this target\n'
+            '  citizen_schema:\n    description: Schema for this project (the project name)\n@APPDEFS@'
+            'targets:\n'
+            '  staging:\n    mode: production\n    run_as:\n      service_principal_name: "@STG_SP@"\n'
+            '    workspace:\n@STG_HOST_LINE@      root_path: /Workspace/citizen/@DOM@/staging/${bundle.name}\n@STG_PERMS@'
+            '    variables:\n      warehouse_id: @WH_STG@\n      citizen_catalog: staging_@DOM@\n      citizen_schema: @SCHEMA@\n@APPSTG@'
+            '  prod:\n    mode: production\n    run_as:\n      service_principal_name: "@PROD_SP@"\n'
+            '    workspace:\n@PROD_HOST_LINE@      root_path: /Workspace/citizen/@DOM@/prod/${bundle.name}\n@PROD_PERMS@'
+            '    variables:\n      warehouse_id: @WH_PROD@\n      citizen_catalog: prod_@DOM@\n      citizen_schema: @SCHEMA@\n@APPPRD@')
+    # Emit workspace.host only when it is actually known. When omitted, the bundle CLI
+    # signs into whatever DATABRICKS_HOST the caller sets - CI sets it per environment
+    # (host_stg / host_prod), which is exactly the v2 layout: staging deploys to the
+    # staging workspace, prod to the prod workspace. A hard-coded placeholder host
+    # (TODO-SET-...) would fail bundle validate.
+    stg_host = WORKSPACES['staging']['host']
+    prod_host = WORKSPACES['prod']['host']
+    for a, b in {'@NAME@': name, '@DOM@': dom, '@SCHEMA@': name, '@WH_STG@': WAREHOUSES['staging'], '@WH_PROD@': WAREHOUSES['prod'],
+                 '@STG_SP@': c['stg_sp'], '@PROD_SP@': c['prod_sp'],
+                 '@STG_HOST_LINE@': ('      host: %s\n' % stg_host) if stg_host else '',
+                 '@PROD_HOST_LINE@': ('      host: %s\n' % prod_host) if prod_host else '',
+                 '@APPDEFS@': adefs, '@APPSTG@': astg, '@APPPRD@': aprd,
+                 '@STG_PERMS@': _target_perms(assets, c['builders']),
+                 '@PROD_PERMS@': _target_perms(assets, c['consumers'])}.items():
+        tmpl = tmpl.replace(a, b)
+    files['databricks.yml'] = tmpl.encode()
+    return name, files, notes
+
+
+# ------------------------------------------------------------------ platform rules (pinned tag)
+def load_platform():
+    dest = Path(tempfile.gettempdir()) / 'citizen-platform-v2'
+    if not (dest / 'checks').exists():
+        r = requests.get(PLATFORM_ZIP, timeout=60)
+        r.raise_for_status()
+        with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+            z.extractall(dest.parent / '_pf')
+        src = next((dest.parent / '_pf').iterdir())
+        src.rename(dest)
+    if str(dest) not in sys.path:
+        sys.path.insert(0, str(dest))
+    return dest
+
+
+def run_checks(files, name):
+    load_platform()
+    os.environ.setdefault('SENSITIVITY_SOURCE', 'unity-catalog')
+    from checks.engine import run_all
+    root = Path(tempfile.mkdtemp()) / name
+    for p, b in files.items():
+        f = root / p
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b)
+    ctx, results = run_all(root)
+    return results
+
+
+def adjudicate(results, dom):
+    '''Pass results through: citizen-platform v2 already has the naming rules, so nothing is downgraded.'''
+    out = []
+    for r in results:
+        ok, lvl, detail = r.ok, r.level, r.detail
+        out.append(dict(id=r.id, name=r.name, ok=ok, level=lvl, detail=detail, fix=r.fix))
+    return out
+
+
+# ------------------------------------------------------------------ GitHub (service principal)
+def _gh_headers():
+    tok = os.environ.get('GITHUB_TOKEN')
+    return {'Authorization': 'Bearer ' + tok, 'Accept': 'application/vnd.github+json'} if tok else None
+
+
+def repo_projects(repo):
+    '''Existing project folders at the repo root.'''
+    h = _gh_headers()
+    if not h:
+        return None
+    r = requests.get('https://api.github.com/repos/%s/git/trees/main?recursive=1' % repo, headers=h, timeout=30)
+    if r.status_code != 200:
+        return None
+    projects = set()
+    for item in r.json().get('tree', []):
+        if item['type'] in ('blob', 'tree') and '/' in item['path'] and not item['path'].startswith('.'):
+            projects.add(item['path'].split('/', 1)[0])
+    return sorted(projects)
+
+
+def project_files(repo, name):
+    '''{path inside the project folder: (bytes, blob sha)} for an existing project.'''
+    h = _gh_headers()
+    if not h:
+        return None
+    api = 'https://api.github.com/repos/' + repo
+    tree = requests.get(api + '/git/trees/main?recursive=1', headers=h, timeout=30).json().get('tree', [])
+    out = {}
+    for item in tree:
+        if item['type'] == 'blob' and item['path'].startswith(name + '/'):
+            blob = requests.get(item['url'], headers=h, timeout=30).json()
+            out[item['path'][len(name) + 1:]] = (base64.b64decode(blob['content']), item['sha'])
+    return out
+
+
+def _norm(path, data):
+    if path.endswith('.json'):
+        try:
+            return json.dumps(json.loads(data), indent=2, sort_keys=True).encode()
+        except Exception:
+            return data
+    return data
+
+
+def open_project_pr(repo, name, files, title, body, existing=None):
+    h = _gh_headers()
+    if not h:
+        return None, 'No GITHUB_TOKEN is configured on the portal app, so the pull request was not opened.'
+    existing = existing or {}
+    changes = {}
+    for pth, data in files.items():
+        data = _norm(pth, data)
+        if pth in existing and _norm(pth, existing[pth][0]) == data:
+            continue
+        changes[pth] = data
+    if not changes:
+        return None, 'No changes: the project in the repo is identical to what you selected, so there is nothing to promote.'
+    api = 'https://api.github.com/repos/' + repo
+    sha = requests.get(api + '/git/ref/heads/main', headers=h, timeout=30).json()['object']['sha']
+    branch = '%s/%s' % ('update' if existing else 'promote', name)
+    r = requests.post(api + '/git/refs', headers=h, json={'ref': 'refs/heads/' + branch, 'sha': sha}, timeout=30)
+    if r.status_code == 422:
+        branch += '-%d' % int(time.time())
+        r = requests.post(api + '/git/refs', headers=h, json={'ref': 'refs/heads/' + branch, 'sha': sha}, timeout=30)
+    r.raise_for_status()
+    wpath = '.github/workflows/promote.yml'
+    if requests.get(api + '/contents/' + wpath + '?ref=' + branch, headers=h, timeout=30).status_code == 404:
+        requests.put(api + '/contents/' + wpath, headers=h,
+                     json={'message': 'Add promote workflow', 'content': base64.b64encode(PROMOTE_WORKFLOW.encode()).decode(), 'branch': branch},
+                     timeout=30).raise_for_status()
+    for pth, data in changes.items():
+        payload = {'message': '%s %s: %s' % ('Update' if existing else 'Promote', name, pth),
+                   'content': base64.b64encode(data).decode(), 'branch': branch}
+        if pth in existing:
+            payload['sha'] = existing[pth][1]
+        requests.put(api + '/contents/%s/%s' % (name, pth), headers=h, json=payload, timeout=30).raise_for_status()
+    pr = requests.post(api + '/pulls', headers=h, json={'title': title, 'head': branch, 'base': 'main', 'body': body}, timeout=30)
+    pr.raise_for_status()
+    return pr.json()['number'], pr.json()['html_url']
+
+
+def list_prs(repo):
+    h = _gh_headers()
+    if not h:
+        return None
+    r = requests.get('https://api.github.com/repos/%s/pulls?state=open&per_page=30' % repo, headers=h, timeout=30)
+    if r.status_code != 200:
+        return None
+    prs = []
+    for p in r.json():
+        st = requests.get('https://api.github.com/repos/%s/commits/%s/check-runs' % (repo, p['head']['sha']), headers=h, timeout=30).json()
+        runs = [(c['name'], c['conclusion'] or c['status']) for c in st.get('check_runs', [])]
+        prs.append(dict(number=p['number'], title=p['title'], user=p['user']['login'], url=p['html_url'],
+                        head=p['head']['ref'], checks=runs))
+    return prs
+
+
+def merge_pr(repo, number):
+    h = _gh_headers()
+    pr = requests.get('https://api.github.com/repos/%s/pulls/%s' % (repo, number), headers=h, timeout=30).json()
+    mergeable = pr.get('mergeable')
+    r = requests.put('https://api.github.com/repos/%s/pulls/%s/merge' % (repo, number), headers=h,
+                     json={'merge_method': 'squash', 'commit_title': '%s (#%s)' % (pr.get('title', 'pr'), number)}, timeout=30)
+    return r.status_code == 200, r.json().get('message', ''), mergeable
+
+
+# ------------------------------------------------------------------ pages
+TABS = [('/', 'Provision'), ('/promote', 'Promote'), ('/change', 'Promote a change'), ('/releases', 'Releases and rollback'), ('/status', 'Status')]
+PAGE = '''<!doctype html><html><head><meta charset=utf-8><title>Promote portal v2</title>
+<style>body{font:15px Arial;margin:0;background:#f4f1fd;color:#262b3d}header{background:#10163f;color:#fff;padding:14px 28px;font-size:20px;font-weight:700}
+main{max-width:980px;margin:16px auto 24px;padding:0 20px}.card{background:#fff;border:2px solid #8b5cf6;border-radius:14px;padding:18px 22px;margin-bottom:18px}
+h2{margin:0 0 10px;color:#3e4b6b}table{border-collapse:collapse;width:100%}td,th{padding:8px;border-bottom:1px solid #e3def7;text-align:left}
+.btn{background:#8b5cf6;color:#fff;border:0;border-radius:8px;padding:8px 16px;font-size:14px;cursor:pointer}.pass{color:#1f8c50}.fail{color:#c82832;font-weight:700}.warn{color:#d9822b}
+small{color:#6e768c}input,select{padding:6px;border:1px solid #cfc8ea;border-radius:6px}.tabs{margin:14px auto 0;max-width:980px;padding:0 20px}
+.tabs a{display:inline-block;padding:6px 14px;margin-right:6px;border-radius:14px;background:#fff;color:#3e4b6b;text-decoration:none;border:1px solid #cfc8ea}
+.tabs a.on{background:#8b5cf6;color:#fff;border-color:#8b5cf6}</style></head><body>
+<header>Promote portal <small style="color:#c9ccee;font-weight:400">· v2 · projects</small></header>
+<div class=tabs>{% for u, t in tabs %}<a href="{{ u }}" class="{{ 'on' if u == cur else '' }}">{{ t }}</a>{% endfor %}</div>
+<main>{{ body|safe }}</main></body></html>'''
+
+
+def page(body, cur='/'):
+    return render_template_string(PAGE, body=body, tabs=TABS, cur=cur)
+
+
+def results_table(rows):
+    out = ['<table><tr><th>Check</th><th>Result</th><th>Detail</th></tr>']
+    for r in rows:
+        cls = 'pass' if r['ok'] else ('fail' if r['level'] == 'error' else 'warn')
+        txt = 'PASS' if r['ok'] else ('FAIL' if r['level'] == 'error' else 'WARN')
+        extra = '<br><small>Found: %s<br>Fix: %s</small>' % (r['detail'], r['fix']) if not r['ok'] else ''
+        out.append('<tr><td>%s</td><td class=%s>%s</td><td>%s%s</td></tr>' % (r['id'], cls, txt, r['name'], extra))
+    return ''.join(out) + '</table>'
+
+
+def mapping_table(dom, project):
+    rows = []
+    for env in ('sandbox', 'staging', 'prod'):
+        ws = WORKSPACES[env]
+        note = 'this workspace' if env == 'sandbox' else 'workspace %s%s' % (ws['ws_id'], ' · host set' if ws['host'] else ' · host not set yet')
+        rows.append('<tr><td>%s</td><td><code>%s.%s</code></td><td>%s</td></tr>' % (env.upper(), ws['catalog'].format(domain=dom), project, note))
+    return '<table><tr><th>Environment</th><th>Catalog.schema</th><th>Workspace</th></tr>%s</table>' % ''.join(rows)
+
+
+def _ctx(w):
+    user, dom = whoami(w)
+    return user, dom, (DOMAINS.get(dom) if dom else None)
+
+
+def no_domain(cur):
+    return page('<div class=card><h2>No domain</h2>You are not in a builder group (sbx-&lt;domain&gt;), so there is nothing to promote yet.</div>', cur=cur)
+
+
+@app.route('/health')
+def health():
+    return {'status': 'ok'}
+
+
+# ------------------------------------------------------------------ Provision
+@app.route('/')
+def provision():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/')
+    body = ['<div class=card><h2>Add a project</h2>'
+            '<form method=get><input name=project placeholder=project_name> <button class=btn>Check project</button></form></div>']
+    name = request.args.get('project', '').strip()
+    if name:
+        s = slug(name)
+        projects = repo_projects(c['repo'])
+        exists = projects is not None and s in projects
+        state = '<p class=warn><b>%s</b> already exists in %s</p>' % (s, c['repo']) if exists else '<p class=pass><b>%s</b> is a new project in %s</p>' % (s, c['repo'])
+        listing = ''
+        if exists:
+            f = project_files(c['repo'], s) or {}
+            names = sorted({p.split('/')[1].split('.')[0] for p in f if p.startswith('resources/')})
+            listing = '<p>Assets already in the project: <b>%s</b></p>' % (', '.join(names) or 'none')
+        body.append('<div class=card><h2>Project: %s</h2>%s%s%s</div>' % (s, state, listing, mapping_table(dom, s)))
+    return page(''.join(body), cur='/')
+
+
+
+# ------------------------------------------------------------------ Promote (multi-asset)
+def _intake(w, dom):
+    me = display_name(w)
+    owner = request.form.get('owner') or me
+    backup = request.form.get('backup_other', '').strip() or request.form.get('backup', '').strip()
+    return me, owner, backup
+
+
+def _selected_assets():
+    chosen = []
+    for v in request.form.getlist('asset'):
+        kind, _, aid = v.partition(':')
+        if kind in ('dashboard', 'app', 'job', 'pipeline') and aid:
+            chosen.append((kind, aid))
+    return chosen
+
+
+def _promote_form(w, user, dom, c, action, project='', err=''):
+    assets = list_assets(w, user)
+    rows = ''.join('<tr><td>%s</td><td>%s</td><td><input type=checkbox name=asset value="%s:%s"></td></tr>' % (a['kind'], a['name'], a['kind'], a['id']) for a in assets)
+    projects = repo_projects(c['repo']) or []
+    opts = ''.join('<option%s>%s</option>' % (' selected' if p == project else '', p) for p in projects)
+    cands = group_members(w, c['builders'], user)
+    bopts = '<option value="">Choose a colleague</option>' + ''.join('<option>%s</option>' % x for x in cands)
+    card = ['<div class=card><h2>%s</h2>' % action]
+    if err:
+        card.append('<p class=fail>%s</p>' % err)
+    card.append('<form method=post><p>Project <select name=project><option value="">choose existing</option>%s</select> or new <input name=new_project placeholder=new_project_name></p>' % opts)
+    card.append('<p>Owner <input name=owner> Backup <select name=backup>%s</select> or <input name=backup_other placeholder=type_a_name></p>' % bopts)
+    card.append('<table><tr><th>Type</th><th>Name</th><th>Promote</th></tr>%s</table>' % (rows or '<tr><td colspan=3>No assets found for your user in the Sandbox.</td></tr>'))
+    card.append('<p><button class=btn>Run checks and open the pull request</button></p></form></div>')
+    return ''.join(card)
+
+
+def _do_promote(w, user, dom, c, project, chosen, cur):
+    me, owner, backup = _intake(w, dom)
+    name, files, notes = build_project_bundle(dom, project, chosen, owner, backup or 'pending')
+    existing = project_files(c['repo'], name)
+    if existing:
+        kept = {p: b for p, (b, _) in existing.items() if not p.startswith('src/')}
+        files = {**kept, **{p: b for p, b in files.items() if p.startswith('src/')}}
+    results = adjudicate(run_checks(files, name), dom)
+    errs = [r for r in results if not r['ok'] and r['level'] == 'error']
+    head = '<div class=card><h2>Project %s (%s)</h2><small>One folder per project in %s: %s</small>' % (
+        project, name, c['repo'], ', '.join(sorted(k for k in files if k.startswith('resources/'))))
+    if notes:
+        head += '<ul>%s</ul>' % ''.join('<li><small>%s</small></li>' % n for n in notes)
+    head += '</div>'
+    if errs:
+        return page(head + '<div class=card><p class=fail>%d blocking finding(s). Fix them in the Sandbox and try again.</p>%s</div>' % (len(errs), results_table(results)), cur=cur)
+    num, url = open_project_pr(c['repo'], name, files,
+                               '%s: %s (%d assets)' % ('Update' if existing else 'Promote', project, len(chosen)),
+                               'Opened by the Promote portal v2.\n\nProject: %s, domain %s. Assets: %s. Owner: %s. Backup: %s.\n'
+                               'Layout: catalog staging_%s / prod_%s, schema %s (project name) in staging (ws %s) and prod (ws %s).\n'
+                               'Pre-flight checks passed in the portal.' % (
+                                   project, dom, ', '.join('%s %s' % (k, a) for k, a in chosen), owner, backup,
+                                   dom, dom, name, WORKSPACES['staging']['ws_id'], WORKSPACES['prod']['ws_id']),
+                               existing=existing)
+    if url:
+        who = 'As a domain lead you can approve and merge it on the Releases tab' if is_lead(user) else 'The domain leads (%s) approve and merge it on the Releases tab' % ', '.join(sorted(DOMAIN_LEADS))
+        return page(head + '<div class=card><h2>Pull request #%s opened</h2><p><a href=%s>%s</a></p><small>%s. Then CI deploys staging and prod.</small></div>' % (num, url, url, who), cur=cur)
+    return page(head + '<div class=card><h2>Ready, but not sent</h2><p>%s</p></div>' % url, cur=cur)
+
+
+@app.route('/promote', methods=['GET'])
+def promote_tab():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/promote')
+    return page(_promote_form(w, user, dom, c, 'Promote assets', request.args.get('project', '')), cur='/promote')
+
+
+@app.route('/promote', methods=['POST'])
+def promote_submit():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/promote')
+    project = (request.form.get('project') or '').strip() or (request.form.get('new_project') or '').strip()
+    chosen = _selected_assets()
+    if not project or not chosen:
+        return page(_promote_form(w, user, dom, c, 'Promote assets', project, err='Pick a project (or type a new one) and at least one asset.'), cur='/promote')
+    return _do_promote(w, user, dom, c, project, chosen, '/promote')
+
+
+
+# ------------------------------------------------------------------ Promote a change
+@app.route('/change', methods=['GET'])
+def change_tab():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/change')
+    projects = repo_projects(c['repo']) or []
+    sel = request.args.get('project', '').strip()
+    body = ['<div class=card><h2>Promote a change</h2>'
+            '<form method=get><select name=project><option value="">choose project</option>%s</select> '
+            '<button class=btn>Show</button></form></div>' % ''.join('<option%s>%s</option>' % (' selected' if p == sel else '', p) for p in projects)]
+    if sel:
+        f = project_files(c['repo'], slug(sel)) or {}
+        names = sorted({p.split('/')[1].split('.')[0] for p in f if p.startswith('resources/')})
+        body.append('<div class=card><h2>Project %s in the repo</h2><p>Assets recorded there: <b>%s</b> (%d files total)</p>%s</div>' % (
+            sel, ', '.join(names) or 'none', len(f), mapping_table(dom, slug(sel))))
+    body.append(_promote_form(w, user, dom, c, 'Update this project', sel))
+    return page(''.join(body), cur='/change')
+
+
+@app.route('/change', methods=['POST'])
+def change_submit():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/change')
+    project = (request.form.get('project') or '').strip()
+    chosen = _selected_assets()
+    if not project or not chosen:
+        return page(_promote_form(w, user, dom, c, 'Update this project', project, err='Pick the project and at least one asset.'), cur='/change')
+    return _do_promote(w, user, dom, c, project, chosen, '/change')
+
+
+# ------------------------------------------------------------------ Releases (lead approval)
+@app.route('/releases')
+def releases():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/releases')
+    lead = is_lead(user)
+    prs = list_prs(c['repo']) or []
+    rows = ''
+    for p in prs:
+        checks = ' '.join('<span class=%s>%s: %s</span>' % ('pass' if cc[1] == 'success' else ('warn' if cc[1] in ('in_progress', 'queued', 'pending') else 'fail'), cc[0], cc[1]) for cc in p['checks'])
+        act = ('<form method=post action=/merge><input type=hidden name=n value=%s><button class=btn>Approve and merge</button></form>' % p['number']) if lead else '<small>waiting for a domain lead</small>'
+        rows += '<tr><td>#%s</td><td><a href=%s>%s</a></td><td>%s</td><td>%s</td><td>%s</td></tr>' % (p['number'], p['url'], p['title'], p['user'], checks or '<small>checks pending</small>', act)
+    body = ['<div class=card><h2>Releases</h2><small>Repo: %s · you are %s domain lead</small>' % (c['repo'], 'a' if lead else 'NOT a')]
+    body.append('<table><tr><th>PR</th><th>Title</th><th>By</th><th>Checks</th><th></th></tr>%s</table></div>' % (rows or '<tr><td colspan=5>No open pull requests.</td></tr>'))
+    if lead:
+        body.append('<div class=card><small>Approve and merge uses the portal service-principal token. After the merge, GitHub Actions deploys to staging and prod (prod is gated by the repo prod environment reviewer).</small></div>')
+    return page(''.join(body), cur='/releases')
+
+
+@app.route('/merge', methods=['POST'])
+def merge():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c or not is_lead(user):
+        return page('<div class=card><p class=fail>Only domain leads can approve and merge.</p></div>', cur='/releases')
+    ok, msg, mergeable = merge_pr(c['repo'], request.form['n'])
+    state = '<p class=pass>Merged.</p>' if ok else '<p class=fail>Merge failed: %s (mergeable=%s)</p>' % (msg, mergeable)
+    return page('<div class=card><h2>PR #%s</h2>%s<p><a href=/releases>Back to releases</a></p></div>' % (request.form['n'], state), cur='/releases')
+
+
+# ------------------------------------------------------------------ Status
+@app.route('/status')
+def status():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/status')
+    projects = repo_projects(c['repo']) or []
+    open_heads = {p['head'].rsplit('/', 1)[-1]: p for p in (list_prs(c['repo']) or [])}
+    rows = ''
+    for p in projects:
+        pr = open_heads.get(p)
+        st = '<a href=%s>PR #%s (in review)</a>' % (pr['url'], pr['number']) if pr else 'merged / deployed'
+        rows += '<tr><td>%s</td><td>%s</td><td><code>%s.%s</code> → <code>staging_%s.%s</code> → <code>prod_%s.%s</code></td></tr>' % (
+            p, st, WORKSPACES['sandbox']['catalog'].format(domain=dom), p, dom, p, dom, p)
+    return page('<div class=card><h2>Status</h2><small>Every project promotes the same layout: one catalog per workspace, schema = project name.</small>'
+                '<table><tr><th>Project</th><th>Where it stands</th><th>Catalog.schema path</th></tr>%s</table></div>'
+                % (rows or '<tr><td colspan=3>No projects in the repo yet.</td></tr>'), cur='/status')
+
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=int(os.environ.get('DATABRICKS_APP_PORT', '8000')))

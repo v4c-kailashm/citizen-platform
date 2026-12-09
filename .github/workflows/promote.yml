@@ -1,15 +1,21 @@
 # Reusable workflow. Domain repos call it pinned to a tag:
-#   uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v1
+#   uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v2
 # Auth in this demo: OAuth client secret of the domain service principal (secrets: inherit; the prod secret
 # lives in the gated 'prod' environment). TARGET design: GitHub OIDC with a federation policy, so no stored secret.
-# The free demo workspace has no account console, so federation could not be set up here.
+# The free demo workspaces have no account console, so federation could not be set up here.
+#
+# Workspace hosts: staging and prod can be different workspaces. Pass host_stg and host_prod.
+# `host` is kept for callers that still use one workspace for both: it is the fallback for either.
 name: promote
 on:
   workflow_call:
     inputs:
-      host: {type: string, required: true}
+      host: {type: string, required: false, default: ''}
+      host_stg: {type: string, required: false, default: ''}
+      host_prod: {type: string, required: false, default: ''}
       client_id_stg: {type: string, required: true}
       client_id_prod: {type: string, required: true}
+      platform_ref: {type: string, required: false, default: v2}   # which citizen-platform version supplies the checks
 
 permissions:
   contents: read
@@ -17,15 +23,21 @@ permissions:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    env:
+      DATABRICKS_HOST: ${{ inputs.host_stg || inputs.host }}
     steps:
+      - name: Require a staging workspace host
+        run: |
+          case "$DATABRICKS_HOST" in
+            ''|*TODO*) echo "::error::No usable staging host. Pass host_stg (or host) from the caller workflow."; exit 1;;
+          esac
       - uses: actions/checkout@v4
         with: {fetch-depth: 0}      # full history, so the secret scan can see the pull request range
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4   # citizen-platform is public: no key or token is needed
         with:
           repository: v4c-kailashm/citizen-platform
-          ref: v1
+          ref: ${{ inputs.platform_ref }}
           path: platform
-          ssh-key: ${{ secrets.PLATFORM_DEPLOY_KEY }}
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install pyyaml sqlglot databricks-sdk
@@ -41,7 +53,6 @@ jobs:
           exit $fail
         env:
           SENSITIVITY_SOURCE: unity-catalog   # read real column tags; never the mock file
-          DATABRICKS_HOST: ${{ inputs.host }}
           DATABRICKS_CLIENT_ID: ${{ inputs.client_id_stg }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET_STG }}
       - name: Secret scan
@@ -54,14 +65,15 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: staging
+    env:
+      DATABRICKS_HOST: ${{ inputs.host_stg || inputs.host }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: v4c-kailashm/citizen-platform
-          ref: v1
+          ref: ${{ inputs.platform_ref }}
           path: platform
-          ssh-key: ${{ secrets.PLATFORM_DEPLOY_KEY }}
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install pyyaml databricks-sdk
@@ -74,7 +86,6 @@ jobs:
             python platform/smoke/run_smoke.py "$d" staging
           done
         env:
-          DATABRICKS_HOST: ${{ inputs.host }}
           DATABRICKS_CLIENT_ID: ${{ inputs.client_id_stg }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET_STG }}
 
@@ -82,14 +93,20 @@ jobs:
     needs: staging
     runs-on: ubuntu-latest
     environment: prod        # required reviewer = domain lead
+    env:
+      DATABRICKS_HOST: ${{ inputs.host_prod || inputs.host }}
     steps:
+      - name: Require a prod workspace host
+        run: |
+          case "$DATABRICKS_HOST" in
+            ''|*TODO*) echo "::error::No usable prod host. Pass host_prod (or host) from the caller workflow."; exit 1;;
+          esac
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: v4c-kailashm/citizen-platform
-          ref: v1
+          ref: ${{ inputs.platform_ref }}
           path: platform
-          ssh-key: ${{ secrets.PLATFORM_DEPLOY_KEY }}
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install pyyaml databricks-sdk
@@ -102,6 +119,5 @@ jobs:
             python platform/smoke/run_smoke.py "$d" prod
           done
         env:
-          DATABRICKS_HOST: ${{ inputs.host }}
           DATABRICKS_CLIENT_ID: ${{ inputs.client_id_prod }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET_PROD }}

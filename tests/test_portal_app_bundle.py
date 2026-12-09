@@ -51,6 +51,14 @@ class AppBundle(unittest.TestCase):
         bad = [(r.id, r.detail) for r in results if not r.ok and r.level == "error"]
         self.assertEqual(bad, [])
 
+    def test_password_variable_ok_but_literal_fails(self):
+        import re
+        from checks.common import PY_LITERAL, SECRET_PATTERNS
+        self.assertIsNone(re.search(PY_LITERAL, "conn = connect(user=u, password=token, sslmode='require')"))
+        self.assertIsNotNone(re.search(PY_LITERAL, 'conn = connect(user=u, password="hunter2hunter2")'))
+        # outside Python files the strict rule still applies
+        self.assertIsNotNone(re.search(SECRET_PATTERNS["hard-coded password or secret"], "password: hunter2hunter2"))
+
     def test_long_names_fit(self):
         self.assertLessEqual(len(portal._app_name("field-operations-tracker", "orders-with-notes-and-photos", "prod")), 30)
 

@@ -11,6 +11,8 @@ SECRET_PATTERNS = {
     "hard-coded password or secret": r"(?i)(password|passwd|client_secret|api_key)\w*\s*[:=]\s*['\"]?[^\s'\"]{4,}",
     "bearer token": r"\bBearer\s+[A-Za-z0-9._-]{25,}",
 }
+# In Python code a variable is not a secret (password=token passes a short-lived token): only a quoted literal counts.
+PY_LITERAL = r"(?i)(password|passwd|client_secret|api_key)\w*\s*[:=]\s*['\"][^\s'\"]{4,}['\"]"
 TEXT_SUFFIXES = {".json", ".yml", ".yaml", ".py", ".sql", ".txt", ".md", ".toml", ".cfg", ".env", ""}
 
 
@@ -67,6 +69,8 @@ def c03_secrets(ctx):
     for p in text_files(ctx["asset"]):
         for n, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
             for name, pat in SECRET_PATTERNS.items():
+                if p.suffix == ".py" and name == "hard-coded password or secret":
+                    pat = PY_LITERAL
                 if re.search(pat, line):
                     hits.append("%s:%d looks like a %s" % (p.relative_to(ctx["asset"]).as_posix(), n, name))
     return Result("C03", "No secrets in files", "error", not hits, "; ".join(hits[:4]),

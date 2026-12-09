@@ -25,14 +25,19 @@ def run_all(asset):
     ctx = build_context(asset)
     checks = list(COMMON)
     kind = ctx["meta"].get("kind")
-    if kind == "dashboard":
-        checks += DASHBOARD
-    elif kind == "app":
-        checks += APP
-    elif kind == "pipeline":
-        checks += PIPELINE
-    elif kind == "job":
-        checks += JOB
+    by_kind = {"dashboard": DASHBOARD, "app": APP, "pipeline": PIPELINE, "job": JOB}
+    if kind == "project":
+        # The portal promotes a whole project: run the checks of every asset kind the project contains.
+        present = set()
+        for res in ctx["resources"]:
+            for rk, k in (("dashboards", "dashboard"), ("apps", "app"), ("pipelines", "pipeline"), ("jobs", "job")):
+                if (res.get("resources") or {}).get(rk):
+                    present.add(k)
+        for k in ("dashboard", "app", "pipeline", "job"):
+            if k in present:
+                checks += by_kind[k]
+    elif kind in by_kind:
+        checks += by_kind[kind]
     return ctx, [c(ctx) for c in checks]
 
 

@@ -11,6 +11,8 @@ SECRET_PATTERNS = {
     "hard-coded password or secret": r"(?i)(password|passwd|client_secret|api_key)\w*\s*[:=]\s*['\"]?[^\s'\"]{4,}",
     "bearer token": r"\bBearer\s+[A-Za-z0-9._-]{25,}",
 }
+# In Python code a variable is not a secret (password=token passes a short-lived token): only a quoted literal counts.
+PY_LITERAL = r"(?i)(password|passwd|client_secret|api_key)\w*\s*[:=]\s*['\"][^\s'\"]{4,}['\"]"
 TEXT_SUFFIXES = {".json", ".yml", ".yaml", ".py", ".sql", ".txt", ".md", ".toml", ".cfg", ".env", ""}
 
 
@@ -33,6 +35,13 @@ def c01_metadata(ctx):
                   "Fill in asset.yml. A backup keeps the asset supported if the owner is away.")
 
 
+def _has_app(ctx):
+    """True for an app asset and for a project bundle that contains an app (a bundle with an app cannot use run_as)."""
+    if (ctx.get("meta") or {}).get("kind") == "app":
+        return True
+    return any((res.get("resources") or {}).get("apps") for res in ctx.get("resources", []))
+
+
 def c02_bundle(ctx):
     b, problems = ctx["bundle"], []
     targets = (b or {}).get("targets", {})
@@ -44,7 +53,7 @@ def c02_bundle(ctx):
         if tgt.get("mode") != "production":
             problems.append("%s: mode must be production" % t)
         ra = tgt.get("run_as", {})
-        if (ctx.get("meta") or {}).get("kind") == "app":
+        if _has_app(ctx):
             # Databricks apps cannot use run_as: the app is owned by whoever deploys it,
             # so CI must sign in as the domain service principal (GitHub OIDC).
             if ra:
@@ -60,6 +69,8 @@ def c03_secrets(ctx):
     for p in text_files(ctx["asset"]):
         for n, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
             for name, pat in SECRET_PATTERNS.items():
+                if p.suffix == ".py" and name == "hard-coded password or secret":
+                    pat = PY_LITERAL
                 if re.search(pat, line):
                     hits.append("%s:%d looks like a %s" % (p.relative_to(ctx["asset"]).as_posix(), n, name))
     return Result("C03", "No secrets in files", "error", not hits, "; ".join(hits[:4]),

@@ -233,8 +233,20 @@ def export_asset(w, kind, aid, key):
         for o in w.workspace.list(src, recursive=True):
             if o.object_type and o.object_type.value == 'FILE' and '__pycache__' not in o.path:
                 files['%s/%s' % (key, o.path[len(src):].lstrip('/'))] = _download(w, o.path)
-        res = ('resources:\n  apps:\n    %s:\n      name: ${var.app_%s}\n      description: %s\n      source_code_path: ../src/%s\n'
-               '      resources:\n        - name: warehouse\n          sql_warehouse:\n            id: ${var.warehouse_id}\n            permission: CAN_USE\n') % (key, key, a.name, key)
+        rlines = []
+        for r in (a.resources or []):
+            if r.sql_warehouse:
+                perm = r.sql_warehouse.permission.value if r.sql_warehouse.permission else 'CAN_USE'
+                rlines.append('        - name: %s\n          sql_warehouse:\n            id: ${var.warehouse_id}\n            permission: %s\n' % (r.name, perm))
+            elif getattr(r, 'postgres', None):
+                # One Lakebase project per environment: the bundle takes the branch and database per target.
+                rlines.append('        - name: %s\n          postgres:\n            branch: ${var.lakebase_branch}\n'
+                              '            database: ${var.lakebase_database}\n            permission: CAN_CONNECT_AND_CREATE\n' % r.name)
+            else:
+                warns.append('resource %s is not carried over (only SQL warehouse and Lakebase are supported); declare it by hand' % r.name)
+        scopes = ''.join('        - %s\n' % sc for sc in (a.user_api_scopes or []))
+        res = ('resources:\n  apps:\n    %s:\n      name: ${var.app_%s}\n      description: %s\n      source_code_path: ../src/%s\n%s'
+               '      resources:\n%s') % (key, key, a.name, key, ('      user_api_scopes:\n' + scopes) if scopes else '', ''.join(rlines))
         return a.name, files, res, warns
     if kind == 'pipeline':
         if not str(aid).isdigit():
@@ -307,14 +319,25 @@ def _target_perms(assets, group):
     return ('    resources:\n' + '\n'.join(lines) + '\n') if lines else ''
 
 
-def _app_vars(assets):
+def _app_name(proj, key, env):
+    '''App names are workspace-global, lowercase, at most 30 characters; do not repeat the project name.'''
+    base = key if key.startswith(proj) else '%s-%s' % (proj, key)
+    return '%s-%s' % (base[:30 - len(env) - 1].rstrip('-'), env)
+
+
+def _app_vars(assets, proj):
     defs, stg, prd = [], [], []
     for kind, _aid, key in assets:
         if kind == 'app':
             defs.append('  app_%s:\n    description: App name for this target\n' % key)
-            stg.append('      app_%s: @PROJ@-%s-stg\n' % (key, key))
-            prd.append('      app_%s: @PROJ@-%s-prod\n' % (key, key))
+            stg.append('      app_%s: %s\n' % (key, _app_name(proj, key, 'stg')))
+            prd.append('      app_%s: %s\n' % (key, _app_name(proj, key, 'prod')))
     return ''.join(defs), ''.join(stg), ''.join(prd)
+
+
+def _lakebase_vars(proj, env):
+    b = 'projects/%s-%s/branches/production' % (proj, env)
+    return '      lakebase_branch: %s\n      lakebase_database: %s/databases/databricks-postgres\n' % (b, b)
 
 
 def build_project_bundle(dom, project, chosen, owner, backup):
@@ -335,18 +358,32 @@ def build_project_bundle(dom, project, chosen, owner, backup):
         res_files.append((key, kind, res))
     for key, kind, res in res_files:
         files['resources/%s.%s.yml' % (key, kind)] = res.encode()
-    adefs, astg, aprd = _app_vars(assets)
-    astg = astg.replace('@PROJ@', name)
-    aprd = aprd.replace('@PROJ@', name)
+    adefs, astg, aprd = _app_vars(assets, name)
+    has_app = any(k == 'app' for k, _a, _k in assets)
+    pg_keys = [key for key, kind, res in res_files if kind == 'app' and '${var.lakebase_branch}' in res]
+    if pg_keys:
+        # Platform convention: one Lakebase project per app and environment, <app>-stg and <app>-prod,
+        # created at provisioning with the default production branch and database.
+        lb = pg_keys[0]
+        if len(pg_keys) > 1:
+            notes.append('more than one app uses Lakebase; the bundle wires them all to the project %s-stg / %s-prod' % (lb, lb))
+        adefs += '  lakebase_branch:\n    description: Lakebase branch for this target\n  lakebase_database:\n    description: Lakebase database for this target\n'
+        astg += _lakebase_vars(lb, 'stg')
+        aprd += _lakebase_vars(lb, 'prod')
+        files['asset.yml'] += b'lakebase_data: start_empty\n'
+    # A bundle that contains an app cannot use run_as (the app is owned by whoever deploys it),
+    # so CI signs in as the domain service principal instead.
+    stg_ra = '' if has_app else '    run_as:\n      service_principal_name: "%s"\n' % c['stg_sp']
+    prod_ra = '' if has_app else '    run_as:\n      service_principal_name: "%s"\n' % c['prod_sp']
     tmpl = ('bundle:\n  name: @NAME@\ninclude:\n  - resources/*.yml\nvariables:\n'
             '  warehouse_id:\n    description: SQL warehouse for this target\n'
             '  citizen_catalog:\n    description: Domain catalog for this target\n'
             '  citizen_schema:\n    description: Schema for this project (the project name)\n@APPDEFS@'
             'targets:\n'
-            '  staging:\n    mode: production\n    run_as:\n      service_principal_name: "@STG_SP@"\n'
+            '  staging:\n    mode: production\n@STG_RA@'
             '    workspace:\n@STG_HOST_LINE@      root_path: /Workspace/citizen/@DOM@/staging/${bundle.name}\n@STG_PERMS@'
             '    variables:\n      warehouse_id: @WH_STG@\n      citizen_catalog: staging_@DOM@\n      citizen_schema: @SCHEMA@\n@APPSTG@'
-            '  prod:\n    mode: production\n    run_as:\n      service_principal_name: "@PROD_SP@"\n'
+            '  prod:\n    mode: production\n@PROD_RA@'
             '    workspace:\n@PROD_HOST_LINE@      root_path: /Workspace/citizen/@DOM@/prod/${bundle.name}\n@PROD_PERMS@'
             '    variables:\n      warehouse_id: @WH_PROD@\n      citizen_catalog: prod_@DOM@\n      citizen_schema: @SCHEMA@\n@APPPRD@')
     # Emit workspace.host only when it is actually known. When omitted, the bundle CLI
@@ -357,7 +394,7 @@ def build_project_bundle(dom, project, chosen, owner, backup):
     stg_host = WORKSPACES['staging']['host']
     prod_host = WORKSPACES['prod']['host']
     for a, b in {'@NAME@': name, '@DOM@': dom, '@SCHEMA@': name, '@WH_STG@': WAREHOUSES['staging'], '@WH_PROD@': WAREHOUSES['prod'],
-                 '@STG_SP@': c['stg_sp'], '@PROD_SP@': c['prod_sp'],
+                 '@STG_RA@': stg_ra, '@PROD_RA@': prod_ra,
                  '@STG_HOST_LINE@': ('      host: %s\n' % stg_host) if stg_host else '',
                  '@PROD_HOST_LINE@': ('      host: %s\n' % prod_host) if prod_host else '',
                  '@APPDEFS@': adefs, '@APPSTG@': astg, '@APPPRD@': aprd,

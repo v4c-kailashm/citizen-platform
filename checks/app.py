@@ -15,11 +15,14 @@ def _app_resource(ctx):
 
 
 def a01_pinned(ctx):
-    req = ctx["asset"] / "src" / "requirements.txt"
-    if not req.exists():
+    # A single app keeps requirements.txt in src/; a project bundle keeps it in src/<app>/.
+    reqs = sorted((ctx["asset"] / "src").rglob("requirements.txt"))
+    if not reqs:
         return Result("A01", "Dependencies are pinned", "error", False, "no requirements.txt", "Add requirements.txt with exact versions.")
-    loose = [l.strip() for l in req.read_text(encoding="utf-8").splitlines()
-             if l.strip() and not l.startswith("#") and "==" not in l]
+    loose = []
+    for req in reqs:
+        loose += [l.strip() for l in req.read_text(encoding="utf-8").splitlines()
+                  if l.strip() and not l.startswith("#") and "==" not in l]
     return Result("A01", "Dependencies are pinned", "error", not loose, "not pinned: " + ", ".join(loose),
                   "Pin each package, e.g. streamlit==1.40.2, so staging and production run the same code.")
 

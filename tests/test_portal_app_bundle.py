@@ -25,7 +25,7 @@ class AppBundle(unittest.TestCase):
             return "fieldops-orders", {"%s/app.py" % key: b"print('hi')\n", "%s/app.yaml" % key: b"command: []\n",
                                        "%s/requirements.txt" % key: b"flask==3.0.3\n"}, APP_RES, []
         portal.export_asset, portal.client = fake_export, lambda: None
-        return portal.build_project_bundle("fieldops", "fieldops-orders", [("app", "fieldops-orders")], "o", "b")
+        return portal.build_project_bundle("fieldops", "fieldops-orders", [("app", "fieldops-orders")], "o", "b", "t")
 
     def test_bundle_shape(self):
         name, files, _ = self.build()

@@ -1,5 +1,6 @@
 owner: a.analyst
 backup: b.analyst
+tester: c.tester
 domain: accounting
 tier: 1
 kind: app

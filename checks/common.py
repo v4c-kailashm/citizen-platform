@@ -174,4 +174,32 @@ def _walk(d):
             yield from _walk(i)
 
 
-COMMON = [c01_metadata, c02_bundle, c03_secrets, c04_personal, c05_permissions, c06_embed, c07_paths, c08_audiences, c09_domain_data]
+def needs_signoff(meta, resources):
+    """Dashboards deploy on checks and approval alone. Apps, pipelines and jobs (and anything else that does something
+    when it runs) need a named person to try them in staging and sign off before production."""
+    if (meta or {}).get("kind") in ("app", "pipeline", "job"):
+        return True
+    for res in resources or []:
+        for kind_key in (res.get("resources") or {}):
+            if kind_key != "dashboards":
+                return True
+    return False
+
+
+def c10_tester(ctx):
+    """A tester is named, and is not the owner: nobody signs off their own work."""
+    if not needs_signoff(ctx["meta"], ctx["resources"]):
+        return Result("C10", "A tester signs off in staging", "error", True, "", "")
+    tester = str(ctx["meta"].get("tester") or "").strip().lower()
+    owner = str(ctx["meta"].get("owner") or "").strip().lower()
+    if not tester:
+        detail = "asset.yml has no tester"
+    elif tester == owner:
+        detail = "the tester is the owner (%s)" % tester
+    else:
+        detail = ""
+    return Result("C10", "A tester signs off in staging", "error", not detail, detail,
+                  "Name a colleague in asset.yml (tester:). They try the asset in staging and approve the staging-signoff step before production.")
+
+
+COMMON = [c01_metadata, c02_bundle, c03_secrets, c04_personal, c05_permissions, c06_embed, c07_paths, c08_audiences, c09_domain_data, c10_tester]

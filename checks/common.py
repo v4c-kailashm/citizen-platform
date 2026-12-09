@@ -33,6 +33,13 @@ def c01_metadata(ctx):
                   "Fill in asset.yml. A backup keeps the asset supported if the owner is away.")
 
 
+def _has_app(ctx):
+    """True for an app asset and for a project bundle that contains an app (a bundle with an app cannot use run_as)."""
+    if (ctx.get("meta") or {}).get("kind") == "app":
+        return True
+    return any((res.get("resources") or {}).get("apps") for res in ctx.get("resources", []))
+
+
 def c02_bundle(ctx):
     b, problems = ctx["bundle"], []
     targets = (b or {}).get("targets", {})
@@ -44,7 +51,7 @@ def c02_bundle(ctx):
         if tgt.get("mode") != "production":
             problems.append("%s: mode must be production" % t)
         ra = tgt.get("run_as", {})
-        if (ctx.get("meta") or {}).get("kind") == "app":
+        if _has_app(ctx):
             # Databricks apps cannot use run_as: the app is owned by whoever deploys it,
             # so CI must sign in as the domain service principal (GitHub OIDC).
             if ra:

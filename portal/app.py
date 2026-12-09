@@ -208,6 +208,117 @@ def list_assets(w, user):
     return sorted(out, key=lambda a: (a['kind'], a['name']))
 
 
+# ------------------------------------------------------------------ projects in the Sandbox
+# A project is created once, in the Sandbox, and everything the builder makes for it belongs to it:
+#   folder   /Workspace/Projects/<domain>/<project>   dashboards and pipeline sources are saved here; the builder group can edit
+#   schema   sandbox_<domain>.<project>                tables the project's assets write; promoted as staging_/prod_<domain>.<project>
+#   apps     named <project> or <project>-<something>   (apps have no folder and no tags)
+#   jobs     tag project=<project>, or named like apps
+# The Promote tab lists a project's assets together; anything outside a project cannot be promoted.
+PROJECTS_ROOT = '/Projects'
+
+
+def project_folder(dom, project):
+    return '%s/%s/%s' % (PROJECTS_ROOT, dom, slug(project))
+
+
+def _belongs_by_name(project, name):
+    n = (name or '').lower()
+    p = slug(project)
+    return (n == p or n.startswith(p + '-')) and not n.endswith(('-stg', '-prod'))
+
+
+def list_projects(w, dom):
+    '''Names of the projects in the domain: the folders under /Projects/<domain>.'''
+    try:
+        return sorted(o.path.rsplit('/', 1)[-1] for o in w.workspace.list('%s/%s' % (PROJECTS_ROOT, dom))
+                      if o.object_type and o.object_type.value == 'DIRECTORY')
+    except Exception:
+        return []
+
+
+def create_project(w, dom, project, user):
+    '''Idempotent. Returns [(what, status, detail)] so the page can show exactly what exists afterwards.'''
+    c = DOMAINS[dom]
+    s = slug(project)
+    out = []
+    folder = project_folder(dom, s)
+    try:
+        existed = True
+        try:
+            w.workspace.get_status(folder)
+        except Exception:
+            existed = False
+        w.workspace.mkdirs(folder)
+        oid = w.workspace.get_status(folder).object_id
+        from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
+        w.permissions.update(request_object_type='directories', request_object_id=str(oid), access_control_list=[
+            AccessControlRequest(group_name=c['builders'], permission_level=PermissionLevel.CAN_EDIT)])
+        out.append(('Folder', 'exists' if existed else 'created', '/Workspace' + folder + ' (%s can edit)' % c['builders']))
+    except Exception as e:
+        out.append(('Folder', 'failed', str(e)[:200]))
+    cat = WORKSPACES['sandbox']['catalog'].format(domain=dom)
+    try:
+        res = w.statement_execution.execute_statement(
+            warehouse_id=os.environ['DATABRICKS_WAREHOUSE_ID'], wait_timeout='50s',
+            statement="CREATE SCHEMA IF NOT EXISTS `%s`.`%s` COMMENT 'Project %s (%s), created by %s'" % (cat, s, s, dom, user))
+        ok = res.status.state.value == 'SUCCEEDED'
+        out.append(('Schema', 'ready' if ok else 'failed', '%s.%s' % (cat, s) if ok else str(res.status.error)[:200]))
+    except Exception as e:
+        out.append(('Schema', 'failed', str(e)[:200]))
+    return out
+
+
+def project_assets(w, dom, project):
+    '''The promotable assets that belong to the project: [dict(kind, id, name)].'''
+    s = slug(project)
+    folder = project_folder(dom, s)
+    out = []
+    try:
+        for o in w.workspace.list(folder, recursive=True):
+            t = o.object_type.value if o.object_type else ''
+            if t == 'DASHBOARD' and o.resource_id:
+                out.append(dict(kind='dashboard', id=o.path, name=o.path.rsplit('/', 1)[-1].replace('.lvdash.json', '')))
+            elif t == 'DIRECTORY' and o.path.rstrip('/').endswith('/transformations'):
+                src = o.path.rsplit('/', 1)[0]
+                out.append(dict(kind='pipeline', id=src, name=src.rsplit('/', 1)[-1]))
+    except Exception:
+        pass
+    try:
+        for a in w.apps.list():
+            if _belongs_by_name(s, a.name):
+                out.append(dict(kind='app', id=a.name, name=a.name))
+    except Exception:
+        pass
+    for wc in (w, WorkspaceClient()):
+        try:
+            found = False
+            for j in wc.jobs.list(limit=100):
+                tags = (j.settings.tags if j.settings and j.settings.tags else {}) or {}
+                if tags.get('project') == s or _belongs_by_name(s, j.settings.name if j.settings else ''):
+                    out.append(dict(kind='job', id=str(j.job_id), name=j.settings.name))
+                found = True
+            if found:
+                break
+        except Exception:
+            continue
+    seen, uniq = set(), []
+    for a in out:
+        k = (a['kind'], a['id'])
+        if k not in seen:
+            seen.add(k)
+            uniq.append(a)
+    return sorted(uniq, key=lambda a: (a['kind'], a['name']))
+
+
+def unassigned_assets(w, user, dom):
+    '''Assets the builder owns that are in no project of the domain: shown, but they cannot be promoted.'''
+    inside = set()
+    for p in list_projects(w, dom):
+        inside |= {(a['kind'], a['id']) for a in project_assets(w, dom, p)}
+    return [a for a in list_assets(w, user) if (a['kind'], a['id']) not in inside]
+
+
 def _download(w, path, source=False):
     if source:
         with w.workspace.download(path, format=ExportFormat.SOURCE) as f:
@@ -551,7 +662,7 @@ def merge_pr(repo, number):
 
 
 # ------------------------------------------------------------------ pages
-TABS = [('/', 'Provision'), ('/promote', 'Promote'), ('/change', 'Promote a change'), ('/releases', 'Releases and rollback'), ('/status', 'Status')]
+TABS = [('/', 'Projects'), ('/promote', 'Promote'), ('/releases', 'Releases and rollback'), ('/status', 'Status')]
 PAGE = '''<!doctype html><html><head><meta charset=utf-8><title>Promote portal v2</title>
 <style>body{font:15px Arial;margin:0;background:#f4f1fd;color:#262b3d}header{background:#10163f;color:#fff;padding:14px 28px;font-size:20px;font-weight:700}
 main{max-width:980px;margin:16px auto 24px;padding:0 20px}.card{background:#fff;border:2px solid #8b5cf6;border-radius:14px;padding:18px 22px;margin-bottom:18px}
@@ -602,29 +713,56 @@ def health():
     return {'status': 'ok'}
 
 
-# ------------------------------------------------------------------ Provision
+# ------------------------------------------------------------------ Projects (create, then see what is in each)
+def _projects_card(w, user, dom, c):
+    rows = ''
+    in_repo = repo_projects(c['repo']) or []
+    for p in list_projects(w, dom):
+        kinds = {}
+        for a in project_assets(w, dom, p):
+            kinds[a['kind']] = kinds.get(a['kind'], 0) + 1
+        summary = ', '.join('%d %s' % (n, k) for k, n in sorted(kinds.items())) or 'no assets yet'
+        rows += '<tr><td>%s</td><td>%s</td><td>%s</td><td><a href="/promote?project=%s">Promote</a></td></tr>' % (
+            p, summary, 'in repo' if p in in_repo else 'not promoted yet', p)
+    return ('<div class=card><h2>Projects in %s</h2><table><tr><th>Project</th><th>Assets</th><th>State</th><th></th></tr>%s</table></div>'
+            % (dom, rows or '<tr><td colspan=4>No projects yet. Create the first one above.</td></tr>'))
+
+
 @app.route('/')
 def provision():
     w = client()
     user, dom, c = _ctx(w)
     if not c:
         return no_domain('/')
-    body = ['<div class=card><h2>Add a project</h2>'
-            '<form method=get><input name=project placeholder=project_name> <button class=btn>Check project</button></form></div>']
+    body = ['<div class=card><h2>Create a project</h2>'
+            '<p><small>A project is your working area: a shared folder for dashboards and pipelines, a schema for the tables '
+            'they write, and a name prefix for apps and jobs. Everything you promote belongs to a project.</small></p>'
+            '<form method=post action=/project><input name=project placeholder=project_name> <button class=btn>Create project</button></form></div>']
     name = request.args.get('project', '').strip()
     if name:
         s = slug(name)
-        projects = repo_projects(c['repo'])
-        exists = projects is not None and s in projects
-        state = '<p class=warn><b>%s</b> already exists in %s</p>' % (s, c['repo']) if exists else '<p class=pass><b>%s</b> is a new project in %s</p>' % (s, c['repo'])
-        listing = ''
-        if exists:
-            f = project_files(c['repo'], s) or {}
-            names = sorted({p.split('/')[1].split('.')[0] for p in f if p.startswith('resources/')})
-            listing = '<p>Assets already in the project: <b>%s</b></p>' % (', '.join(names) or 'none')
-        body.append('<div class=card><h2>Project: %s</h2>%s%s%s</div>' % (s, state, listing, mapping_table(dom, s)))
+        body.append('<div class=card><h2>Project: %s</h2><p>Folder <code>%s</code> · apps and jobs named <code>%s-&lt;name&gt;</code></p>%s</div>'
+                    % (s, '/Workspace' + project_folder(dom, s), s, mapping_table(dom, s)))
+    body.append(_projects_card(w, user, dom, c))
     return page(''.join(body), cur='/')
 
+
+@app.route('/project', methods=['POST'])
+def project_create():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/')
+    name = slug(request.form.get('project') or '')
+    if not name or len(name) > 40:
+        return page('<div class=card><p class=fail>Give the project a short name (letters, numbers, hyphens).</p><a href=/>Back</a></div>', cur='/')
+    done = create_project(w, dom, name, user)
+    rows = ''.join('<tr><td>%s</td><td class=%s>%s</td><td>%s</td></tr>' % (
+        what, 'pass' if st in ('created', 'exists', 'ready') else 'fail', st, detail) for what, st, detail in done)
+    return page('<div class=card><h2>Project %s</h2><table><tr><th></th><th>State</th><th>Where</th></tr>%s</table>'
+                '<p><small>Save dashboards and pipelines in the folder. Name apps and jobs <code>%s-&lt;name&gt;</code>. '
+                'Then open the Promote tab.</small></p><p><a href="/promote?project=%s">Go to Promote</a> · <a href=/>Projects</a></p></div>'
+                % (name, rows, name, name), cur='/')
 
 
 # ------------------------------------------------------------------ Promote (multi-asset)
@@ -646,21 +784,39 @@ def _selected_assets():
 
 
 def _promote_form(w, user, dom, c, action, project='', err=''):
-    assets = list_assets(w, user)
-    rows = ''.join('<tr><td>%s</td><td>%s</td><td><input type=checkbox name=asset value="%s:%s"></td></tr>' % (a['kind'], a['name'], a['kind'], a['id']) for a in assets)
-    projects = repo_projects(c['repo']) or []
+    '''Pick a project (created in Provision), see all its assets together, promote them in one pull request.'''
+    projects = list_projects(w, dom)
     opts = ''.join('<option%s>%s</option>' % (' selected' if p == project else '', p) for p in projects)
-    cands = group_members(w, c['builders'], user)
-    bopts = '<option value="">Choose a colleague</option>' + ''.join('<option>%s</option>' % x for x in cands)
     card = ['<div class=card><h2>%s</h2>' % action]
     if err:
         card.append('<p class=fail>%s</p>' % err)
-    card.append('<form method=post><p>Project <select name=project><option value="">choose existing</option>%s</select> or new <input name=new_project placeholder=new_project_name></p>' % opts)
-    card.append('<p>Owner <input name=owner> Backup <select name=backup>%s</select> or <input name=backup_other placeholder=type_a_name></p>' % bopts)
-    card.append('<p>Tester <select name=tester>%s</select> or <input name=tester_other placeholder=type_a_name> '
-                '<small>(required for apps, pipelines and jobs; not the owner. Tries it in staging and signs off.)</small></p>' % bopts)
-    card.append('<table><tr><th>Type</th><th>Name</th><th>Promote</th></tr>%s</table>' % (rows or '<tr><td colspan=3>No assets found for your user in the Sandbox.</td></tr>'))
-    card.append('<p><button class=btn>Run checks and open the pull request</button></p></form></div>')
+    card.append('<form method=get><p>Project <select name=project><option value="">choose a project</option>%s</select> '
+                '<button class=btn>Show its assets</button> <small>New project? Create it on the Projects tab first.</small></p></form>' % opts)
+    if project:
+        s = slug(project)
+        assets = project_assets(w, dom, s) if s in projects else []
+        in_repo = (repo_projects(c['repo']) or [])
+        note = ('<p class=warn><b>%s</b> is already in %s: this opens an update to it.</p>' % (s, c['repo'])) if s in in_repo else \
+               ('<p class=pass><b>%s</b> is not in %s yet: this is its first promotion.</p>' % (s, c['repo']))
+        cands = group_members(w, c['builders'], user)
+        bopts = '<option value="">Choose a colleague</option>' + ''.join('<option>%s</option>' % x for x in cands)
+        rows = ''.join('<tr><td>%s</td><td>%s</td><td><input type=checkbox name=asset value="%s:%s" checked></td></tr>'
+                       % (a['kind'], a['name'], a['kind'], a['id']) for a in assets)
+        card.append('<form method=post><input type=hidden name=project value="%s">%s' % (s, note))
+        card.append('<p>Owner <input name=owner> Backup <select name=backup>%s</select> or <input name=backup_other placeholder=type_a_name></p>' % bopts)
+        card.append('<p>Tester <select name=tester>%s</select> or <input name=tester_other placeholder=type_a_name> '
+                    '<small>(required for apps, pipelines and jobs; not the owner. Tries it in staging and signs off.)</small></p>' % bopts)
+        card.append('<table><tr><th>Type</th><th>Name</th><th>Promote</th></tr>%s</table>'
+                    % (rows or '<tr><td colspan=3>This project has no promotable assets yet. Save dashboards and pipelines in %s, '
+                               'and name apps and jobs %s-&lt;name&gt;.</td></tr>' % ('/Workspace' + project_folder(dom, s), s)))
+        card.append('<p><button class=btn>Run checks and open the pull request</button></p></form>')
+    loose = unassigned_assets(w, user, dom) if project else []
+    if loose:
+        card.append('<details><summary><small>%d of your assets are in no project and cannot be promoted</small></summary>'
+                    '<table>%s</table><small>Move a dashboard or pipeline into the project folder, or name an app or job '
+                    '&lt;project&gt;-&lt;name&gt;.</small></details>' % (
+                        len(loose), ''.join('<tr><td>%s</td><td>%s</td></tr>' % (a['kind'], a['name']) for a in loose)))
+    card.append('</div>')
     return ''.join(card)
 
 
@@ -700,7 +856,7 @@ def promote_tab():
     user, dom, c = _ctx(w)
     if not c:
         return no_domain('/promote')
-    return page(_promote_form(w, user, dom, c, 'Promote assets', request.args.get('project', '')), cur='/promote')
+    return page(_promote_form(w, user, dom, c, 'Promote a project', request.args.get('project', '')), cur='/promote')
 
 
 @app.route('/promote', methods=['POST'])
@@ -709,46 +865,32 @@ def promote_submit():
     user, dom, c = _ctx(w)
     if not c:
         return no_domain('/promote')
-    project = (request.form.get('project') or '').strip() or (request.form.get('new_project') or '').strip()
+    project = slug(request.form.get('project') or '')
     chosen = _selected_assets()
-    if not project or not chosen:
-        return page(_promote_form(w, user, dom, c, 'Promote assets', project, err='Pick a project (or type a new one) and at least one asset.'), cur='/promote')
+    if not project or project not in list_projects(w, dom):
+        return page(_promote_form(w, user, dom, c, 'Promote a project', '', err='Pick a project. Create a new one on the Projects tab.'), cur='/promote')
+    members = {(a['kind'], a['id']) for a in project_assets(w, dom, project)}
+    outside = [x for x in chosen if x not in members]
+    chosen = [x for x in chosen if x in members]
+    if outside or not chosen:
+        err = ('%d selected asset(s) are not in project %s and were ignored.' % (len(outside), project)) if outside else 'Tick at least one asset.'
+        return page(_promote_form(w, user, dom, c, 'Promote a project', project, err=err), cur='/promote')
     return _do_promote(w, user, dom, c, project, chosen, '/promote')
 
 
 
 # ------------------------------------------------------------------ Promote a change
+# A change is the same flow: pick the project, its assets are listed together, the portal opens an update PR
+# when the project is already in the repo. The old tab redirects here.
 @app.route('/change', methods=['GET'])
 def change_tab():
-    w = client()
-    user, dom, c = _ctx(w)
-    if not c:
-        return no_domain('/change')
-    projects = repo_projects(c['repo']) or []
     sel = request.args.get('project', '').strip()
-    body = ['<div class=card><h2>Promote a change</h2>'
-            '<form method=get><select name=project><option value="">choose project</option>%s</select> '
-            '<button class=btn>Show</button></form></div>' % ''.join('<option%s>%s</option>' % (' selected' if p == sel else '', p) for p in projects)]
-    if sel:
-        f = project_files(c['repo'], slug(sel)) or {}
-        names = sorted({p.split('/')[1].split('.')[0] for p in f if p.startswith('resources/')})
-        body.append('<div class=card><h2>Project %s in the repo</h2><p>Assets recorded there: <b>%s</b> (%d files total)</p>%s</div>' % (
-            sel, ', '.join(names) or 'none', len(f), mapping_table(dom, slug(sel))))
-    body.append(_promote_form(w, user, dom, c, 'Update this project', sel))
-    return page(''.join(body), cur='/change')
+    return redirect('/promote' + ('?project=' + slug(sel) if sel else ''))
 
 
 @app.route('/change', methods=['POST'])
 def change_submit():
-    w = client()
-    user, dom, c = _ctx(w)
-    if not c:
-        return no_domain('/change')
-    project = (request.form.get('project') or '').strip()
-    chosen = _selected_assets()
-    if not project or not chosen:
-        return page(_promote_form(w, user, dom, c, 'Update this project', project, err='Pick the project and at least one asset.'), cur='/change')
-    return _do_promote(w, user, dom, c, project, chosen, '/change')
+    return promote_submit()
 
 
 # ------------------------------------------------------------------ Releases (lead approval)

@@ -93,3 +93,21 @@ class ProjectKind(unittest.TestCase):
         ids = {r.id for r in results if not r.ok}
         self.assertNotIn("D01", ids)
         self.assertTrue({"D02", "D03", "D05"} <= ids)
+
+    def test_every_dashboard_in_a_project_is_checked(self):
+        """A good dashboard first and a bad one second: the bad one must still be caught."""
+        import shutil, yaml
+        tmp = self._project("good_dashboard")
+        bad = SAMPLES / "bad_dashboard"
+        for f in (bad / "resources").glob("*.yml"):
+            data = yaml.safe_load(f.read_text(encoding="utf-8"))
+            for d in data["resources"]["dashboards"].values():
+                d["file_path"] = "../src/" + Path(d["file_path"]).name
+            data["resources"]["dashboards"] = {"zz_bad": next(iter(data["resources"]["dashboards"].values()))}
+            (tmp / "resources" / "zz_bad.dashboard.yml").write_text(yaml.safe_dump(data), encoding="utf-8")
+        for f in (bad / "src").glob("*.lvdash.json"):
+            shutil.copy(f, tmp / "src" / f.name)
+        _, results = run_all(tmp)
+        d05 = next(r for r in results if r.id == "D05")
+        self.assertFalse(d05.ok)
+        self.assertIn("zz_bad", d05.detail)

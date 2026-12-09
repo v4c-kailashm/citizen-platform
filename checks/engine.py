@@ -21,24 +21,41 @@ def build_context(asset):
     return dict(asset=asset, meta=meta or {}, bundle=bundle or {}, resources=resources, policy=pol, sensitivity=sens)
 
 
+RES_KEYS = (("dashboards", "dashboard"), ("apps", "app"), ("pipelines", "pipeline"), ("jobs", "job"))
+
+
+def _per_asset(ctx, by_kind):
+    """Project bundles: run each asset kind's checks once per resource file, so every dashboard, app,
+    pipeline and job is checked (not just the first). A check fails if it fails for any asset."""
+    merged = {}
+    for res in ctx["resources"]:
+        body = res.get("resources") or {}
+        for rk, kind in RES_KEYS:
+            for key in (body.get(rk) or {}):
+                one = dict(ctx, resources=[{"resources": {rk: {key: body[rk][key]}}}])
+                for check in by_kind[kind]:
+                    r = check(one)
+                    cur = merged.get(r.id)
+                    detail = ("[%s] %s" % (key, r.detail)) if (not r.ok and r.detail) else ""
+                    if cur is None:
+                        r.detail = detail
+                        merged[r.id] = r
+                    elif not r.ok:
+                        cur.ok = False
+                        cur.detail = "; ".join(x for x in (cur.detail, detail) if x)
+    return list(merged.values())
+
+
 def run_all(asset):
     ctx = build_context(asset)
-    checks = list(COMMON)
     kind = ctx["meta"].get("kind")
     by_kind = {"dashboard": DASHBOARD, "app": APP, "pipeline": PIPELINE, "job": JOB}
+    results = [c(ctx) for c in COMMON]
     if kind == "project":
-        # The portal promotes a whole project: run the checks of every asset kind the project contains.
-        present = set()
-        for res in ctx["resources"]:
-            for rk, k in (("dashboards", "dashboard"), ("apps", "app"), ("pipelines", "pipeline"), ("jobs", "job")):
-                if (res.get("resources") or {}).get(rk):
-                    present.add(k)
-        for k in ("dashboard", "app", "pipeline", "job"):
-            if k in present:
-                checks += by_kind[k]
+        results += _per_asset(ctx, by_kind)
     elif kind in by_kind:
-        checks += by_kind[kind]
-    return ctx, [c(ctx) for c in checks]
+        results += [c(ctx) for c in by_kind[kind]]
+    return ctx, results
 
 
 def report(ctx, results):

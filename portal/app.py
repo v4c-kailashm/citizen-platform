@@ -39,13 +39,13 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
 from databricks.sdk.service.workspace import ExportFormat
 
-PLATFORM_ZIP = 'https://github.com/v4c-kailashm/citizen-platform/archive/refs/tags/v2.zip'
+PLATFORM_ZIP = 'https://github.com/v4c-kailashm/citizen-platform/archive/refs/tags/v3.zip'
 HOST = 'https://dbc-bf541c80-c370.cloud.databricks.com'
 WAREHOUSES = {'staging': '155b39321ad3d9e8', 'prod': '8a837ab4a465d182'}   # one SQL warehouse per workspace
 DOMAIN_LEADS = {'vaishnavi.s.borkar@v4c.ai', 'kailash.s.malani@v4c.ai'}
 
 # The three environments. Staging and prod are separate workspaces; CI deploys
-# there with the domain service principals (CLIENT_ID_STG / CLIENT_ID_PROD).
+# there with the domain service principals (DBX_STAGING_SP_CLIENT_ID / DBX_PROD_SP_CLIENT_ID).
 # Set STAGING_HOST / PROD_HOST in the app env once the workspace hosts are known.
 WORKSPACES = {
     'sandbox': dict(host=HOST, ws_id=None, catalog='sandbox_{domain}'),
@@ -68,12 +68,12 @@ permissions:
   contents: read
 jobs:
   promote:
-    uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v2
+    uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v3
     with:
-      host_stg: ${{ vars.DATABRICKS_HOST_STG || vars.DATABRICKS_HOST }}
-      host_prod: ${{ vars.DATABRICKS_HOST_PROD || vars.DATABRICKS_HOST }}
-      client_id_stg: ${{ vars.CLIENT_ID_STG }}
-      client_id_prod: ${{ vars.CLIENT_ID_PROD }}
+      staging_host: ${{ vars.DBX_STAGING_HOST }}
+      prod_host: ${{ vars.DBX_PROD_HOST }}
+      staging_client_id: ${{ vars.DBX_STAGING_SP_CLIENT_ID }}
+      prod_client_id: ${{ vars.DBX_PROD_SP_CLIENT_ID }}
     secrets: inherit
 
 '''
@@ -351,7 +351,7 @@ def build_project_bundle(dom, project, chosen, owner, backup):
             '    variables:\n      warehouse_id: @WH_PROD@\n      citizen_catalog: prod_@DOM@\n      citizen_schema: @SCHEMA@\n@APPPRD@')
     # Emit workspace.host only when it is actually known. When omitted, the bundle CLI
     # signs into whatever DATABRICKS_HOST the caller sets - CI sets it per environment
-    # (host_stg / host_prod), which is exactly the v2 layout: staging deploys to the
+    # (staging_host / prod_host), the three-workspace layout: staging deploys to the
     # staging workspace, prod to the prod workspace. A hard-coded placeholder host
     # (TODO-SET-...) would fail bundle validate.
     stg_host = WORKSPACES['staging']['host']
@@ -370,7 +370,7 @@ def build_project_bundle(dom, project, chosen, owner, backup):
 
 # ------------------------------------------------------------------ platform rules (pinned tag)
 def load_platform():
-    dest = Path(tempfile.gettempdir()) / 'citizen-platform-v2'
+    dest = Path(tempfile.gettempdir()) / 'citizen-platform-v3'
     if not (dest / 'checks').exists():
         r = requests.get(PLATFORM_ZIP, timeout=60)
         r.raise_for_status()

@@ -53,9 +53,9 @@ and is promoted with ONE pull request.
    SQL warehouse per workspace (staging 155b39321ad3d9e8, prod 8a837ab4a465d182).
 3. Staging/prod catalogs `staging_<domain>` / `prod_<domain>` exist; the project schema is created by the
    domain service principal (`sp-<domain>-stg` / `sp-<domain>-prod`) when the bundle deploys.
-4. This portal runs the checks of citizen-platform tag v2 (staging_/prod_/sandbox_ naming, D06 and C04
+4. This portal runs the checks of citizen-platform tag v3 (staging_/prod_/sandbox_ naming, D06 and C04
    updated). Nothing is downgraded any more.
-5. The reusable promote workflow at tag v2 takes `host_stg` and `host_prod`, so staging and prod deploy to
+5. The reusable promote workflow at tag v3 takes `staging_host` and `prod_host`, so staging and prod deploy to
    their own workspaces with their own client id and secret.
 6. Jobs that reference pipelines by id are rewritten to
    ${resources.pipelines.<key>.id}; promote the pipeline in the same project.

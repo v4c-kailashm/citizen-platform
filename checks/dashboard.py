@@ -8,7 +8,7 @@ from .model import Result
 
 
 def _dashboard_files(ctx):
-    return sorted((ctx["asset"] / "src").glob("*.lvdash.json"))
+    return sorted((ctx["asset"] / "src").rglob("*.lvdash.json"))   # the portal nests files as src/<project>/
 
 
 def _datasets(ctx):

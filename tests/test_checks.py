@@ -80,3 +80,16 @@ class ProjectKind(unittest.TestCase):
     def test_good_project_is_clean(self):
         _, results = run_all(self._project("good_dashboard"))
         self.assertEqual({r.id for r in results if not r.ok}, set())
+
+    def test_dashboard_found_in_nested_project_folder(self):
+        """Portal layout is src/<project>/<name>.lvdash.json; the dashboard checks must still see the file."""
+        import shutil
+        tmp = self._project("bad_dashboard")
+        nested = tmp / "src" / "proj"
+        nested.mkdir()
+        for f in (tmp / "src").glob("*.lvdash.json"):
+            shutil.move(str(f), str(nested / f.name))
+        _, results = run_all(tmp)
+        ids = {r.id for r in results if not r.ok}
+        self.assertNotIn("D01", ids)
+        self.assertTrue({"D02", "D03", "D05"} <= ids)

@@ -54,3 +54,29 @@ class Checks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProjectKind(unittest.TestCase):
+    """The portal writes kind: project; the checks for each asset kind in it must still run."""
+
+    def _project(self, sample):
+        import shutil, tempfile, yaml
+        tmp = Path(tempfile.mkdtemp()) / "asset"
+        shutil.copytree(SAMPLES / sample, tmp)
+        m = yaml.safe_load((tmp / "asset.yml").read_text(encoding="utf-8"))
+        m["kind"] = "project"
+        (tmp / "asset.yml").write_text(yaml.safe_dump(m), encoding="utf-8")
+        return tmp
+
+    def test_project_runs_dashboard_checks(self):
+        _, results = run_all(self._project("bad_dashboard"))
+        ids = {r.id for r in results if not r.ok}
+        self.assertTrue({"D02", "D03", "D05", "D06"} <= ids)
+
+    def test_project_runs_app_checks(self):
+        _, results = run_all(self._project("bad_app"))
+        self.assertTrue({"A01", "A03"} <= {r.id for r in results if not r.ok})
+
+    def test_good_project_is_clean(self):
+        _, results = run_all(self._project("good_dashboard"))
+        self.assertEqual({r.id for r in results if not r.ok}, set())

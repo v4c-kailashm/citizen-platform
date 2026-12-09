@@ -1,21 +1,21 @@
 # Reusable workflow. Domain repos call it pinned to a tag:
-#   uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v2
+#   uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v3
 # Auth in this demo: OAuth client secret of the domain service principal (secrets: inherit; the prod secret
 # lives in the gated 'prod' environment). TARGET design: GitHub OIDC with a federation policy, so no stored secret.
 # The free demo workspaces have no account console, so federation could not be set up here.
 #
-# Workspace hosts: staging and prod can be different workspaces. Pass host_stg and host_prod.
-# `host` is kept for callers that still use one workspace for both: it is the fallback for either.
+# Names: callers store the hosts and client IDs as repo variables (DBX_STAGING_HOST, DBX_PROD_HOST,
+# DBX_STAGING_SP_CLIENT_ID, DBX_PROD_SP_CLIENT_ID) and the secrets DBX_STAGING_SP_CLIENT_SECRET (repo) and
+# DBX_PROD_SP_CLIENT_SECRET (the gated 'prod' environment). Passed with secrets: inherit.
 name: promote
 on:
   workflow_call:
     inputs:
-      host: {type: string, required: false, default: ''}
-      host_stg: {type: string, required: false, default: ''}
-      host_prod: {type: string, required: false, default: ''}
-      client_id_stg: {type: string, required: true}
-      client_id_prod: {type: string, required: true}
-      platform_ref: {type: string, required: false, default: v2}   # which citizen-platform version supplies the checks
+      staging_host: {type: string, required: true}        # URL of the staging workspace
+      prod_host: {type: string, required: true}           # URL of the prod workspace
+      staging_client_id: {type: string, required: true}   # application ID of sp-<domain>-stg
+      prod_client_id: {type: string, required: true}      # application ID of sp-<domain>-prod
+      platform_ref: {type: string, required: false, default: v3}   # which citizen-platform version supplies the checks
 
 permissions:
   contents: read
@@ -24,12 +24,12 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     env:
-      DATABRICKS_HOST: ${{ inputs.host_stg || inputs.host }}
+      DATABRICKS_HOST: ${{ inputs.staging_host }}
     steps:
       - name: Require a staging workspace host
         run: |
           case "$DATABRICKS_HOST" in
-            ''|*TODO*) echo "::error::No usable staging host. Pass host_stg (or host) from the caller workflow."; exit 1;;
+            ''|*TODO*) echo "::error::No usable staging host. Pass staging_host from the caller workflow."; exit 1;;
           esac
       - uses: actions/checkout@v4
         with: {fetch-depth: 0}      # full history, so the secret scan can see the pull request range
@@ -53,8 +53,8 @@ jobs:
           exit $fail
         env:
           SENSITIVITY_SOURCE: unity-catalog   # read real column tags; never the mock file
-          DATABRICKS_CLIENT_ID: ${{ inputs.client_id_stg }}
-          DATABRICKS_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET_STG }}
+          DATABRICKS_CLIENT_ID: ${{ inputs.staging_client_id }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_STAGING_SP_CLIENT_SECRET }}
       - name: Secret scan
         uses: gitleaks/gitleaks-action@v2
         env:
@@ -66,7 +66,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: staging
     env:
-      DATABRICKS_HOST: ${{ inputs.host_stg || inputs.host }}
+      DATABRICKS_HOST: ${{ inputs.staging_host }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -86,20 +86,20 @@ jobs:
             python platform/smoke/run_smoke.py "$d" staging
           done
         env:
-          DATABRICKS_CLIENT_ID: ${{ inputs.client_id_stg }}
-          DATABRICKS_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET_STG }}
+          DATABRICKS_CLIENT_ID: ${{ inputs.staging_client_id }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_STAGING_SP_CLIENT_SECRET }}
 
   prod:
     needs: staging
     runs-on: ubuntu-latest
     environment: prod        # required reviewer = domain lead
     env:
-      DATABRICKS_HOST: ${{ inputs.host_prod || inputs.host }}
+      DATABRICKS_HOST: ${{ inputs.prod_host }}
     steps:
       - name: Require a prod workspace host
         run: |
           case "$DATABRICKS_HOST" in
-            ''|*TODO*) echo "::error::No usable prod host. Pass host_prod (or host) from the caller workflow."; exit 1;;
+            ''|*TODO*) echo "::error::No usable prod host. Pass prod_host from the caller workflow."; exit 1;;
           esac
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -119,5 +119,5 @@ jobs:
             python platform/smoke/run_smoke.py "$d" prod
           done
         env:
-          DATABRICKS_CLIENT_ID: ${{ inputs.client_id_prod }}
-          DATABRICKS_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET_PROD }}
+          DATABRICKS_CLIENT_ID: ${{ inputs.prod_client_id }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_PROD_SP_CLIENT_SECRET }}

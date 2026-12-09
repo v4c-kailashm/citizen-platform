@@ -5,7 +5,7 @@ The one repo for the citizen-developer promotion platform (Elevate demo, synthet
 | Folder | What it is |
 |---|---|
 | `checks/`, `run_checks.py`, `policy/` | Standards checks: C01-C09 all assets, D01-D06 dashboards, A01-A05 apps, J01-J05 jobs, P01-P05 pipelines |
-| `.github/workflows/promote.yml` | Reusable workflow the domain repos call, pinned to a tag (`@v2`) |
+| `.github/workflows/promote.yml` | Reusable workflow the domain repos call, pinned to a tag (`@v3`) |
 | `.github/workflows/test.yml` | Runs the unit tests on every push and pull request |
 | `portal/` | Promote portal v2 (Databricks App in the sandbox workspace): one pull request per project, releases and rollback |
 | `smoke/` | Smoke test run after each deploy |
@@ -24,12 +24,12 @@ The one repo for the citizen-developer promotion platform (Elevate demo, synthet
 ```yaml
 jobs:
   promote:
-    uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v2
+    uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v3
     with:
-      host_stg: ${{ vars.DATABRICKS_HOST_STG }}
-      host_prod: ${{ vars.DATABRICKS_HOST_PROD }}
-      client_id_stg: ${{ vars.CLIENT_ID_STG }}
-      client_id_prod: ${{ vars.CLIENT_ID_PROD }}
+      staging_host: ${{ vars.DBX_STAGING_HOST }}
+      prod_host: ${{ vars.DBX_PROD_HOST }}
+      staging_client_id: ${{ vars.DBX_STAGING_SP_CLIENT_ID }}
+      prod_client_id: ${{ vars.DBX_PROD_SP_CLIENT_ID }}
     secrets: inherit
 ```
 

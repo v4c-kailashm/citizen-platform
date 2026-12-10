@@ -1,0 +1,77 @@
+# Sandbox validation gate (pre-merge). Canonical home: v4c-kailashm/citizen-platform smoke/.
+"""Sandbox validation gate (pre-merge). Usage: run_sandbox_validation.py <asset_dir>
+
+The validation run replaces staging as the pre-merge step: the project bundle is deployed into a
+THROWAWAY schema inside sandbox_<domain> in this (sandbox) workspace, the full smoke suite
+(run_smoke.py: DDL, dashboards, apps, jobs, pipelines, data checks, determinism) runs against it as
+the authenticating service principal, and the schema is deleted afterwards no matter what happened.
+
+Everything happens in the workspace the environment authenticates to (DATABRICKS_HOST etc.), so in
+CI point those variables at the sandbox workspace with the domain service principal. Optional
+SMOKE_WAREHOUSE_ID selects the SQL warehouse (otherwise the first warehouse is used).
+"""
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+
+import yaml
+from databricks.sdk import WorkspaceClient
+
+asset = pathlib.Path(sys.argv[1]).resolve()
+meta = yaml.safe_load((asset / "asset.yml").read_text(encoding="utf-8"))
+dom = meta["domain"]
+project = meta.get("project") or asset.name
+s = re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-")
+cat = "sandbox_%s" % dom
+schema = "validation_%s_%d" % (s, int(time.time()))
+
+w = WorkspaceClient()
+db = asset / "databricks.yml"
+backup = db.read_text(encoding="utf-8")
+
+wh = os.environ.get("SMOKE_WAREHOUSE_ID") or os.environ.get("DATABRICKS_WAREHOUSE_ID")
+if not wh:
+    warehouses = list(w.warehouses.list())
+    if not warehouses:
+        sys.exit("FAIL no SQL warehouse in the sandbox workspace - set SMOKE_WAREHOUSE_ID")
+    wh = warehouses[0].id
+
+appvars = {}
+for p in sorted((asset / "resources").glob("*.yml")):
+    body = (yaml.safe_load(p.read_text(encoding="utf-8")) or {}).get("resources") or {}
+    for k in ((body.get("apps") or {}) or {}):
+        appvars["app_%s" % k] = "validation-%s-%s" % (schema, k)
+
+print("sandbox validation: catalog %s, throwaway schema %s, warehouse %s" % (cat, schema, wh))
+rc = 1
+try:
+    w.schemas.create(catalog_name=cat, name=schema,
+                     comment="throwaway validation schema for %s - deleted after the run" % project)
+    doc = yaml.safe_load(backup)
+    doc.setdefault("targets", {})["sandbox-validation"] = {
+        "mode": "production",
+        "workspace": {"host": w.config.host,
+                      "root_path": "/Workspace/citizen/%s/validation/%s" % (dom, schema)},
+        "variables": {"warehouse_id": wh, "citizen_catalog": cat, "citizen_schema": schema, **appvars},
+    }
+    db.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    subprocess.run(["databricks", "bundle", "deploy", "-t", "sandbox-validation"], cwd=asset, check=True)
+    env = dict(os.environ, SMOKE_CHECK_DETERMINISM="1")
+    rc = subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve().parent / "run_smoke.py"),
+                         str(asset), "sandbox-validation"], env=env).returncode
+finally:
+    db.write_text(backup, encoding="utf-8")
+    try:
+        subprocess.run(["databricks", "bundle", "destroy", "-t", "sandbox-validation", "--auto-approve"],
+                       cwd=asset, capture_output=True, text=True, timeout=600)
+    except Exception as e:
+        print("WARN bundle destroy did not finish (%s) - deployed resources may linger" % e)
+    try:
+        w.schemas.delete(full_name="%s.%s" % (cat, schema))
+        print("deleted throwaway schema %s.%s" % (cat, schema))
+    except Exception as e:
+        print("WARN could not delete %s.%s: %s" % (cat, schema, e))
+sys.exit(rc)

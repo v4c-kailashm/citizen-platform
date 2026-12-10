@@ -24,9 +24,10 @@ asset = pathlib.Path(sys.argv[1]).resolve()
 meta = yaml.safe_load((asset / "asset.yml").read_text(encoding="utf-8"))
 dom = meta["domain"]
 project = meta.get("project") or asset.name
-s = re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-")
+s = re.sub(r"[^a-z0-9]+", "_", project.lower()).strip("_")
 cat = "sandbox_%s" % dom
-schema = "validation_%s_%d" % (s, int(time.time()))
+stamp = int(time.time())
+schema = "validation_%s_%d" % (s, stamp)
 
 w = WorkspaceClient()
 db = asset / "databricks.yml"
@@ -39,11 +40,14 @@ if not wh:
         sys.exit("FAIL no SQL warehouse in the sandbox workspace - set SMOKE_WAREHOUSE_ID")
     wh = warehouses[0].id
 
+# App names: lowercase letters, digits and hyphens, at most 30 characters, unique per run.
 appvars = {}
 for p in sorted((asset / "resources").glob("*.yml")):
     body = (yaml.safe_load(p.read_text(encoding="utf-8")) or {}).get("resources") or {}
     for k in ((body.get("apps") or {}) or {}):
-        appvars["app_%s" % k] = "validation-%s-%s" % (schema, k)
+        tail = "-%d" % (stamp % 10**6)
+        base = re.sub(r"[^a-z0-9]+", "-", k.lower()).strip("-")
+        appvars["app_%s" % k] = ("v-" + base)[:30 - len(tail)].rstrip("-") + tail
 
 print("sandbox validation: catalog %s, throwaway schema %s, warehouse %s" % (cat, schema, wh))
 rc = 1
@@ -51,11 +55,17 @@ try:
     w.schemas.create(catalog_name=cat, name=schema,
                      comment="throwaway validation schema for %s - deleted after the run" % project)
     doc = yaml.safe_load(backup)
+    # Start from the staging target's variables so every declared variable has a value (hosts, Lakebase paths...).
+    # Lakebase: the sandbox keeps its own project per app, named like the staging one with -sbx in place of -stg.
+    base_vars = dict((((doc.get("targets") or {}).get("staging") or {}).get("variables")) or {})
+    for k, v in list(base_vars.items()):
+        if k.startswith("lakebase_"):
+            base_vars[k] = re.sub(r"-stg(?=/|$)", "-sbx", str(v))
     doc.setdefault("targets", {})["sandbox-validation"] = {
         "mode": "production",
         "workspace": {"host": w.config.host,
                       "root_path": "/Workspace/citizen/%s/validation/%s" % (dom, schema)},
-        "variables": {"warehouse_id": wh, "citizen_catalog": cat, "citizen_schema": schema, **appvars},
+        "variables": {**base_vars, "warehouse_id": wh, "citizen_catalog": cat, "citizen_schema": schema, **appvars},
     }
     db.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     subprocess.run(["databricks", "bundle", "deploy", "-t", "sandbox-validation"], cwd=asset, check=True)

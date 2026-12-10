@@ -15,8 +15,8 @@ The one repo for the citizen-developer promotion platform (Elevate demo, synthet
 
 | | Workspace | Catalogs | Service principals |
 |---|---|---|---|
-| Sandbox | 7474659227995815 | `sandbox_<domain>` | builder groups `sbx-<domain>` |
-| Staging | 7474653842584905 | `staging_<domain>` | `sp-<domain>-stg` |
+| Sandbox | 7474659227995815 | `sandbox_<domain>` | builder groups `sbx-<domain>`, `sp-<domain>-sbx` runs the validation |
+| Staging (v3 only) | 7474653842584905 | `staging_<domain>` | `sp-<domain>-stg` |
 | Prod | 7474655549345102 | `prod_<domain>` | `sp-<domain>-prod` |
 
 ## How a domain repo calls the workflow
@@ -24,13 +24,17 @@ The one repo for the citizen-developer promotion platform (Elevate demo, synthet
 ```yaml
 jobs:
   promote:
-    uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v3
+    uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v4
     with:
-      staging_host: ${{ vars.DBX_STAGING_HOST }}
+      sandbox_host: ${{ vars.DBX_SANDBOX_HOST }}
+      sandbox_client_id: ${{ vars.DBX_SANDBOX_SP_CLIENT_ID }}
       prod_host: ${{ vars.DBX_PROD_HOST }}
-      staging_client_id: ${{ vars.DBX_STAGING_SP_CLIENT_ID }}
       prod_client_id: ${{ vars.DBX_PROD_SP_CLIENT_ID }}
     secrets: inherit
 ```
+
+v4 has no permanent staging. On a pull request: standards checks, then a validation run (the asset is deployed into a
+throwaway schema in the sandbox workspace and smoke-tested, then deleted). On merge to `main`: checks, then the `prod`
+environment (the owner confirms) and the production deploy. `@v3` keeps the older sandbox -> staging -> sign-off -> prod path.
 
 Domains use a pinned tag, so they cannot weaken the checks. Release a change by merging to `main` and moving to a new tag.

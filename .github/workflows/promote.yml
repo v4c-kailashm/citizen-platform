@@ -1,21 +1,26 @@
-# Reusable workflow. Domain repos call it pinned to a tag:
-#   uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v3
-# Auth in this demo: OAuth client secret of the domain service principal (secrets: inherit; the prod secret
-# lives in the gated 'prod' environment). TARGET design: GitHub OIDC with a federation policy, so no stored secret.
-# The free demo workspaces have no account console, so federation could not be set up here.
+# Reusable workflow, v4: sandbox -> validation gate -> production. There is no permanent staging environment:
+# the validation run IS the staging step. Domain repos call it pinned to a tag:
+#   uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v4
 #
-# Names: callers store the hosts and client IDs as repo variables (DBX_STAGING_HOST, DBX_PROD_HOST,
-# DBX_STAGING_SP_CLIENT_ID, DBX_PROD_SP_CLIENT_ID) and the secrets DBX_STAGING_SP_CLIENT_SECRET (repo) and
-# DBX_PROD_SP_CLIENT_SECRET (the gated 'prod' environment). Passed with secrets: inherit.
+#   pull request  ->  checks  ->  validate   (throwaway schema in the sandbox workspace, deleted afterwards)
+#   merge to main ->  checks  ->  prod       (the owner confirms: PR approval, then the 'prod' environment reviewer)
+#
+# Auth in this demo: OAuth client secret of the domain service principal. The sandbox principal runs the validation
+# (repo secret DBX_SANDBOX_SP_CLIENT_SECRET); the prod principal deploys (secret DBX_PROD_SP_CLIENT_SECRET, held in the
+# gated 'prod' environment). TARGET design: GitHub OIDC with a federation policy, so no stored secret. The free demo
+# workspaces have no account console, so federation could not be set up here.
+#
+# Callers store the hosts and client IDs as repo variables (DBX_SANDBOX_HOST, DBX_SANDBOX_SP_CLIENT_ID, DBX_PROD_HOST,
+# DBX_PROD_SP_CLIENT_ID) and pass the secrets with secrets: inherit.
 name: promote
 on:
   workflow_call:
     inputs:
-      staging_host: {type: string, required: true}        # URL of the staging workspace
+      sandbox_host: {type: string, required: true}        # URL of the sandbox workspace, where the validation run happens
+      sandbox_client_id: {type: string, required: true}   # application ID of sp-<domain>-sbx
       prod_host: {type: string, required: true}           # URL of the prod workspace
-      staging_client_id: {type: string, required: true}   # application ID of sp-<domain>-stg
       prod_client_id: {type: string, required: true}      # application ID of sp-<domain>-prod
-      platform_ref: {type: string, required: false, default: v3}   # which citizen-platform version supplies the checks
+      platform_ref: {type: string, required: false, default: v4}   # which citizen-platform version supplies the checks
 
 permissions:
   contents: read
@@ -24,12 +29,12 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     env:
-      DATABRICKS_HOST: ${{ inputs.staging_host }}
+      DATABRICKS_HOST: ${{ inputs.sandbox_host }}
     steps:
-      - name: Require a staging workspace host
+      - name: Require a sandbox workspace host
         run: |
           case "$DATABRICKS_HOST" in
-            ''|*TODO*) echo "::error::No usable staging host. Pass staging_host from the caller workflow."; exit 1;;
+            ''|*TODO*) echo "::error::No usable sandbox host. Pass sandbox_host from the caller workflow."; exit 1;;
           esac
       - uses: actions/checkout@v4
         with: {fetch-depth: 0}      # full history, so the secret scan can see the pull request range
@@ -41,34 +46,31 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install pyyaml sqlglot databricks-sdk
-      - uses: databricks/setup-cli@main
-        with: {version: 0.298.0}   # pinned: CI and developer machines must write and read the same bundle state
-      - name: Standards checks and bundle validate, every asset
+      - name: Standards checks, every asset
         run: |
           fail=0
           for d in $(find . -name asset.yml -not -path './platform/*' -exec dirname {} \;); do
             python platform/run_checks.py "$d" || fail=1
-            (cd "$d" && databricks bundle validate -t staging) || fail=1
           done
           exit $fail
         env:
           SENSITIVITY_SOURCE: unity-catalog   # read real column tags; never the mock file
-          DATABRICKS_CLIENT_ID: ${{ inputs.staging_client_id }}
-          DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_STAGING_SP_CLIENT_SECRET }}
+          DATABRICKS_CLIENT_ID: ${{ inputs.sandbox_client_id }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_SANDBOX_SP_CLIENT_SECRET }}
       - name: Secret scan
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  staging:
+  # The validation run replaces staging. Each asset is deployed into a throwaway schema in the sandbox workspace and
+  # smoke-tested there (DDL, pipelines and jobs, dashboards, apps, data checks, determinism); everything is deleted
+  # afterwards, whatever the result. Runs before the merge, so a failing run blocks the pull request.
+  validate:
     needs: checks
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    environment: staging
-    outputs:
-      signoff: ${{ steps.need.outputs.signoff }}   # true when an app, pipeline or job needs a tester
     env:
-      DATABRICKS_HOST: ${{ inputs.staging_host }}
+      DATABRICKS_HOST: ${{ inputs.sandbox_host }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -78,38 +80,25 @@ jobs:
           path: platform
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install pyyaml databricks-sdk
+      - run: pip install pyyaml databricks-sdk requests
       - uses: databricks/setup-cli@main
         with: {version: 0.298.0}   # pinned: CI and developer machines must write and read the same bundle state
-      - name: Deploy to Citizen Staging and smoke test
+      - name: Validation run in a throwaway schema
         run: |
+          fail=0
           for d in $(find . -name asset.yml -not -path './platform/*' -exec dirname {} \;); do
-            (cd "$d" && databricks bundle deploy -t staging)
-            python platform/smoke/run_smoke.py "$d" staging
+            python platform/smoke/run_sandbox_validation.py "$d" || fail=1
           done
+          exit $fail
         env:
-          DATABRICKS_CLIENT_ID: ${{ inputs.staging_client_id }}
-          DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_STAGING_SP_CLIENT_SECRET }}
-      - name: Does a tester need to sign off?
-        id: need
-        run: echo "signoff=$(PYTHONPATH=platform python platform/signoff_needed.py .)" >> "$GITHUB_OUTPUT"
-
-  # The tester (not the owner) tries the asset in Citizen Staging and approves this step. Only runs when the
-  # repo holds an app, pipeline or job; dashboards go straight to the production approval.
-  # The reviewer is set on the repo's 'staging-signoff' environment (required reviewers = the tester).
-  signoff:
-    needs: staging
-    if: needs.staging.outputs.signoff == 'true'
-    runs-on: ubuntu-latest
-    environment: staging-signoff
-    steps:
-      - run: echo "Tester signed off the staging deployment."
+          DATABRICKS_CLIENT_ID: ${{ inputs.sandbox_client_id }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_SANDBOX_SP_CLIENT_SECRET }}
 
   prod:
-    needs: [staging, signoff]
-    if: ${{ !cancelled() && needs.staging.result == 'success' && (needs.signoff.result == 'success' || needs.signoff.result == 'skipped') }}
+    needs: checks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: prod        # required reviewer = domain lead
+    environment: prod        # required reviewer = the owner / domain lead confirms here
     env:
       DATABRICKS_HOST: ${{ inputs.prod_host }}
     steps:
@@ -126,7 +115,7 @@ jobs:
           path: platform
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install pyyaml databricks-sdk
+      - run: pip install pyyaml databricks-sdk requests
       - uses: databricks/setup-cli@main
         with: {version: 0.298.0}   # pinned: CI and developer machines must write and read the same bundle state
       - name: Deploy to Citizen Prod and smoke test

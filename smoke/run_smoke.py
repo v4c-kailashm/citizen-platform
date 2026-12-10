@@ -64,6 +64,11 @@ def subst(s):
     return re.sub(r"\$\{var\.(\w+)\}", lambda m: str(vars_.get(m.group(1), m.group(0))), str(s))
 
 
+def q(name):
+    """Backtick-quote each part of a dotted name: schemas like project-a contain hyphens."""
+    return ".".join("`%s`" % part.replace("`", "") for part in str(name).split("."))
+
+
 def sql(statement):
     res = w.statement_execution.execute_statement(
         warehouse_id=vars_["warehouse_id"], statement=statement, wait_timeout="50s")
@@ -228,7 +233,7 @@ def fingerprint():
     '''Order-independent fingerprint of every output table: (rows, SUM(xxhash64(*)).'''
     out = {}
     for t in output_tables():
-        row = sql("SELECT COUNT(*), SUM(xxhash64(*)) FROM %s" % t.full_name)
+        row = sql("SELECT COUNT(*), SUM(xxhash64(*)) FROM %s" % q(t.full_name))
         out[t.name.lower()] = (row[0][0], row[0][1]) if row else ("?", "?")
     return out
 
@@ -273,14 +278,14 @@ def smoke_data():
                   "match" if ok else "missing %s, type drift %s" % (missing, drift)))
             if not ok:
                 failed.append("columns:%s" % t.name)
-        rows = sql("SELECT COUNT(*) FROM %s" % t.full_name)
+        rows = sql("SELECT COUNT(*) FROM %s" % q(t.full_name))
         n = int(rows[0][0]) if rows else 0
         if n == 0:
             notes.append("%s has 0 rows (expected when the DDL creates the table empty)" % tag)
             continue
         names = list(cols)
         counts = [int(x) for x in sql("SELECT %s FROM %s"
-                    % (", ".join("SUM(CASE WHEN %s IS NULL THEN 1 ELSE 0 END)" % c for c in names), t.full_name))[0]]
+                    % (", ".join("SUM(CASE WHEN %s IS NULL THEN 1 ELSE 0 END)" % q(c) for c in names), q(t.full_name)))[0]]
         allnull = [k for k, v in zip(names, counts) if v >= n]
         partial = ["%s=%d" % (k, v) for k, v in zip(names, counts) if 0 < v < n]
         tested += 1
@@ -289,7 +294,7 @@ def smoke_data():
             failed.append("nulls:%s" % t.name)
         else:
             print("PASS %s NULL probe: %s" % (tag, "none" if not partial else ", ".join(partial) + " (partial, reported)"))
-        d = int(sql("SELECT COUNT(*) FROM (SELECT DISTINCT * FROM %s)" % t.full_name)[0][0])
+        d = int(sql("SELECT COUNT(*) FROM (SELECT DISTINCT * FROM %s)" % q(t.full_name))[0][0])
         tested += 1
         if d < n:
             msg = "%s duplicates: %d of %d row(s) are exact duplicates" % (tag, n - d, n)
@@ -310,20 +315,23 @@ def smoke_data():
 # ------------------------------------------------------------------ run
 kind = meta["kind"]
 smoke_ddl()
-if kind in ("dashboard", "project"):
-    smoke_dashboards()
-if kind == "app":
-    smoke_app(resource_keys("apps")[0])
-elif kind == "project":
-    for key in resource_keys("apps"):
-        smoke_app(key)
 
+# Jobs and pipelines run first: the tables a project's dashboards and apps read exist only after they run.
 job_keys = resource_keys("jobs") if kind in ("project", "job") else []
 pipe_keys = resource_keys("pipelines") if kind in ("project", "pipeline") else []
 for key in job_keys:
     smoke_job(key)
 for key in pipe_keys:
     smoke_pipeline(key)
+
+if kind in ("dashboard", "project") and not failed:
+    smoke_dashboards()
+if not failed:
+    if kind == "app":
+        smoke_app(resource_keys("apps")[0])
+    elif kind == "project":
+        for key in resource_keys("apps"):
+            smoke_app(key)
 
 if DETERMINISM and (job_keys or pipe_keys) and not any(f.startswith(("job:", "pipeline:")) for f in failed):
     before = fingerprint()

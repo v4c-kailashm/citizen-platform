@@ -62,9 +62,14 @@ and is promoted with ONE pull request.
 
 ## Source of truth and deploy
 
-The portal's code lives here, in `portal/` on `main`. The copy in the sandbox workspace is a deploy of this folder:
-change it through a pull request, then run `portal/deploy.sh <profile>` from an up-to-date `main`. Do not edit the
-workspace copy in place; the next deploy overwrites it.
+The app runs from a Git folder in the sandbox workspace: `/Workspace/Shared/citizen-platform` (this repo), source path
+`/Workspace/Shared/citizen-platform/portal`. Work happens in Git:
+
+1. Edit in the Git folder (Workspace, `Shared`, `citizen-platform`) on a branch, or locally. Commit and push with your own
+   GitHub link (Settings, Linked accounts). Open a pull request into `main`.
+2. After the merge, deploy: `portal/deploy.sh <profile>` pulls `main` in the Git folder and redeploys the app.
+
+A Git folder does not pull or push by itself: edits not committed stay only in the workspace, so commit often.
 
 ## Request a space
 

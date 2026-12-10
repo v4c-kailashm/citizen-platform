@@ -19,13 +19,13 @@ and is promoted with ONE pull request.
 
 ## Tabs
 
-- **Projects** - create a project (a shared folder `/Workspace/Projects/<domain>/<project>`, a schema
-  `sandbox_<domain>.<project>`, and the naming rule for apps and jobs) and see what each project holds.
-  Dashboards and pipeline sources belong to a project by folder; apps and jobs by name
-  (`<project>` or `<project>-<name>`) or, for jobs, the tag `project=<project>`. Apps have no folder and no tags.
-- **Promote** - pick a project, see all its assets together, add owner, backup and tester, run the platform
-  checks, open ONE pull request (a first promotion or an update, detected from the repo). Assets that are in no
-  project are listed but cannot be promoted.
+- **Provision** — enter a project name; the portal checks the domain repo for an
+  existing project folder and shows the catalog.schema the project gets in
+  sandbox, staging and prod.
+- **Promote** — pick an existing project or type a new one, tick any number of
+  your sandbox assets, run the platform checks, open one PR.
+- **Promote a change** — same, but scoped to an existing project (updates code;
+  keeps the recorded owner/backup/config).
 - **Releases and rollback** — open PRs with check status. Domain leads get an
   Approve and merge button (squash merge via the portal token). After merge,
   GitHub Actions deploys staging, then prod (gated by the repo prod env reviewer).
@@ -59,3 +59,16 @@ and is promoted with ONE pull request.
    their own workspaces with their own client id and secret.
 6. Jobs that reference pipelines by id are rewritten to
    ${resources.pipelines.<key>.id}; promote the pipeline in the same project.
+
+## Source of truth and deploy
+
+The portal's code lives here, in `portal/` on `main`. The copy in the sandbox workspace is a deploy of this folder:
+change it through a pull request, then run `portal/deploy.sh <profile>` from an up-to-date `main`. Do not edit the
+workspace copy in place; the next deploy overwrites it.
+
+## Request a space
+
+`Projects` tab, `Create project`: one action creates the sandbox folder `/Projects/<domain>/<project>`, the schema
+`sandbox_<domain>.<project>`, the grants (builder group: read on silver and gold, write inside the project schema), the
+Git folder `dev/<project>/` in the domain repo and the membership record `dev/<project>/members.yml`. The `Members` tab
+adds or removes colleagues (read, or write as a co-builder) with the matching grants.

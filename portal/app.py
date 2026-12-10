@@ -1,8 +1,13 @@
 '''Promote portal v2: project-based promotion of a builder Sandbox assets.
 
 Tabs:
-  Provision         add a project name, see whether it already exists, and the
-                    catalog.schema it gets in sandbox, staging and prod.
+  Provision         add a project name, check it, and create the space: schema
+                    sandbox_<domain>.<project> with grants (read on silver/gold,
+                    write inside the project schema only) plus a dev/<project>/
+                    folder in the domain repo.
+  Members           the project owner adds colleagues from the same sbx-<domain>
+                    builder group as members: schema grants (read, or write as a
+                    co-builder) and the right to promote each other's assets.
   Promote           pick the project and any number of Sandbox assets
                     (dashboards, apps, jobs, pipelines) -> ONE pull request.
   Promote a change  update the assets of an existing project.
@@ -39,7 +44,7 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
 from databricks.sdk.service.workspace import ExportFormat
 
-PLATFORM_ZIP = 'https://github.com/v4c-kailashm/citizen-platform/archive/refs/tags/v3.zip'
+PLATFORM_ZIP = 'https://github.com/v4c-kailashm/citizen-platform/archive/refs/tags/v4.zip'
 HOST = 'https://dbc-bf541c80-c370.cloud.databricks.com'
 WAREHOUSES = {'staging': '155b39321ad3d9e8', 'prod': '8a837ab4a465d182'}   # one SQL warehouse per workspace
 DOMAIN_LEADS = {'vaishnavi.s.borkar@v4c.ai', 'kailash.s.malani@v4c.ai'}
@@ -68,11 +73,11 @@ permissions:
   contents: read
 jobs:
   promote:
-    uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v3
+    uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v4
     with:
-      staging_host: ${{ vars.DBX_STAGING_HOST }}
+      sandbox_host: ${{ vars.DBX_SANDBOX_HOST }}
+      sandbox_client_id: ${{ vars.DBX_SANDBOX_SP_CLIENT_ID }}
       prod_host: ${{ vars.DBX_PROD_HOST }}
-      staging_client_id: ${{ vars.DBX_STAGING_SP_CLIENT_ID }}
       prod_client_id: ${{ vars.DBX_PROD_SP_CLIENT_ID }}
     secrets: inherit
 
@@ -122,60 +127,69 @@ def slug(s):
 
 
 # ------------------------------------------------------------------ assets (all four kinds)
-def list_assets(w, user):
-    '''Everything the builder owns in the Sandbox: dashboards, apps, jobs, pipelines.
+def list_assets(w, user, dom=None, creators=None):
+    '''Everything the builder and their project members own in the Sandbox: dashboards, apps,
+    jobs, pipelines, tables.
     Dashboards/apps come from the builder token. Jobs and pipelines often need the
     portal service principal (the builder token has no jobs scope, and the SDP list
     API hides serverless pipelines), so both clients are tried per kind. Pipelines
     are also discovered from the builder's pipeline source folders.'''
+    team = {(x or '').strip().lower() for x in (creators or []) if (x or '').strip()}
+    team.add((user or '').lower())
     out = []
 
-    def add(kind, aid, name):
+    def add(kind, aid, name, creator=None):
         if all(not (o['kind'] == kind and o['name'].lower() == (name or '').lower()) for o in out):
-            out.append(dict(kind=kind, id=aid, name=name))
+            out.append(dict(kind=kind, id=aid, name=name, creator=creator))
 
-    try:
-        for o in w.workspace.list('/Users/%s' % user):
-            if o.object_type and o.object_type.value == 'DASHBOARD' and o.resource_id:
-                add('dashboard', o.path, o.path.rsplit('/', 1)[-1].replace('.lvdash.json', ''))
-    except Exception:
-        pass
-    try:
-        for a in w.apps.list():
-            if a.creator == user and a.name not in ('promote-portal', 'promote-portal-v2') and not a.name.endswith(('-stg', '-prod')):
-                add('app', a.name, a.name)
-    except Exception:
-        pass
+    # dashboards sit in each member's home folder; the builder token lists the
+    # builder's own home, the portal service principal lists everyone's
+    def _dash(wc, u):
+        try:
+            for o in wc.workspace.list('/Users/%s' % u):
+                if o.object_type and o.object_type.value == 'DASHBOARD' and o.resource_id:
+                    add('dashboard', o.path, o.path.rsplit('/', 1)[-1].replace('.lvdash.json', ''), u)
+            return True
+        except Exception:
+            return False
+
+    for u in sorted(team):
+        for wc in (w, WorkspaceClient()):
+            if _dash(wc, u):
+                break
+    for wc in (w, WorkspaceClient()):
+        try:
+            for a in wc.apps.list():
+                if (a.creator or '').lower() in team and a.name not in ('promote-portal', 'promote-portal-v2') and not a.name.endswith(('-stg', '-prod')):
+                    add('app', a.name, a.name, a.creator)
+        except Exception:
+            pass
 
     # jobs: builder token first, then the portal service principal; the list item
     # itself carries creator_user_name, so no per-job GET is needed here
     job_rows = []
     pipe_ids = []
     for wc in (w, WorkspaceClient()):
-        if job_rows:
-            break
         try:
             for j in wc.jobs.list(limit=100, expand_tasks=True):
                 for t in (j.settings.tasks if j.settings else []) or []:
                     pt = getattr(t, 'pipeline_task', None)
                     if pt and pt.pipeline_id and pt.pipeline_id not in pipe_ids:
                         pipe_ids.append(pt.pipeline_id)
-                if (j.creator_user_name or '').lower() == (user or '').lower():
-                    job_rows.append((j.job_id, j.settings.name))
+                if (j.creator_user_name or '').lower() in team:
+                    job_rows.append((j.job_id, j.settings.name, j.creator_user_name))
         except Exception:
             continue
-    for jid, nm in job_rows:
-        add('job', str(jid), nm)
+    for jid, nm, cu in job_rows:
+        add('job', str(jid), nm, cu)
 
     # pipelines: list API (usually empty for serverless SDP), then ids referenced
     # by jobs, then the builder's pipeline source folders
     pipe_rows = []
     for wc in (w, WorkspaceClient()):
-        if pipe_rows:
-            break
         try:
             for p in wc.pipelines.list_pipelines():
-                if (p.creator_user_name or '').lower() == (user or '').lower():
+                if (p.creator_user_name or '').lower() in team:
                     pipe_rows.append((p.pipeline_id, p.name))
         except Exception:
             continue
@@ -185,26 +199,45 @@ def list_assets(w, user):
         for wc in (w, WorkspaceClient()):
             try:
                 spec = wc.pipelines.get(pid)
-                if (spec.creator_user_name or '').lower() == (user or '').lower():
+                if (spec.creator_user_name or '').lower() in team:
                     pipe_rows.append((pid, spec.name))
                 break
             except Exception:
                 continue
-    try:
-        for o in w.workspace.list('/Users/%s' % user):
-            if not (o.object_type and o.object_type.value == 'DIRECTORY'):
-                continue
+    for u in sorted(team):
+        for wc in (w, WorkspaceClient()):
             try:
-                kids = list(w.workspace.list(o.path))
+                for o in wc.workspace.list('/Users/%s' % u):
+                    if not (o.object_type and o.object_type.value == 'DIRECTORY'):
+                        continue
+                    try:
+                        kids = list(wc.workspace.list(o.path))
+                    except Exception:
+                        continue
+                    if any(k.object_type and k.object_type.value == 'DIRECTORY' and k.path.rstrip('/').endswith('/transformations') for k in kids):
+                        if all(x[1].lower() != o.path.rsplit('/', 1)[-1].lower() for x in pipe_rows):
+                            pipe_rows.append((o.path, o.path.rsplit('/', 1)[-1]))
+                break
             except Exception:
                 continue
-            if any(k.object_type and k.object_type.value == 'DIRECTORY' and k.path.rstrip('/').endswith('/transformations') for k in kids):
-                if all(x[1].lower() != o.path.rsplit('/', 1)[-1].lower() for x in pipe_rows):
-                    pipe_rows.append((o.path, o.path.rsplit('/', 1)[-1]))
-    except Exception:
-        pass
     for pid, nm in pipe_rows:
         add('pipeline', str(pid), nm)
+
+    # tables: the builder's own tables in the domain sandbox catalog. Bundles cannot
+    # deploy tables directly, so the DDL is exported as src/<table>/<table>.sql and a
+    # sql_task job re-creates the table in staging/prod (CREATE TABLE IF NOT EXISTS).
+    if dom:
+        cat = 'sandbox_%s' % dom
+        for wc in (w, WorkspaceClient()):
+            try:
+                for sch in wc.schemas.list(catalog_name=cat):
+                    for t in wc.tables.list(catalog_name=cat, schema_name=sch.name):
+                        if not t.name or 'VIEW' in (t.table_type or ''):
+                            continue
+                        if (t.created_by or '').lower() in team:
+                            add('table', t.full_name, t.name, t.created_by)
+            except Exception:
+                pass
     return sorted(out, key=lambda a: (a['kind'], a['name']))
 
 
@@ -321,11 +354,19 @@ def unassigned_assets(w, user, dom):
 
 
 def _download(w, path, source=False):
-    if source:
-        with w.workspace.download(path, format=ExportFormat.SOURCE) as f:
-            return f.read()
-    with w.workspace.download(path) as f:
-        return f.read()
+    '''Builder token first, then the portal service principal, so files created
+    by project members can be exported too (home folders are owner-only).'''
+    err = None
+    for wc in (w, WorkspaceClient()):
+        try:
+            if source:
+                with wc.workspace.download(path, format=ExportFormat.SOURCE) as f:
+                    return f.read()
+            with wc.workspace.download(path) as f:
+                return f.read()
+        except Exception as e:
+            err = err or e
+    raise err
 
 
 def export_asset(w, kind, aid, key):
@@ -339,7 +380,10 @@ def export_asset(w, kind, aid, key):
                '      dataset_schema: ${var.citizen_schema}\n      embed_credentials: false\n') % (key, display, key, key)
         return display, {'%s/%s.lvdash.json' % (key, key): body}, res, warns
     if kind == 'app':
-        a = w.apps.get(aid)
+        try:
+            a = w.apps.get(aid)
+        except Exception:
+            a = WorkspaceClient().apps.get(aid)   # a co-member's app: the portal SP can read it
         src = (a.active_deployment.source_code_path if a.active_deployment else None) or a.default_source_code_path
         files = {}
         for o in w.workspace.list(src, recursive=True):
@@ -399,6 +443,32 @@ def export_asset(w, kind, aid, key):
         if p.spec.catalog or p.spec.schema:
             warns.append('pipeline currently targets %s.%s in the Sandbox; the promoted bundle points it at ${var.citizen_catalog}.${var.citizen_schema}' % (p.spec.catalog, p.spec.schema))
         return display, files, res, warns
+    if kind == 'table':
+        try:
+            t = w.tables.get(aid)
+        except Exception:
+            t = WorkspaceClient().tables.get(aid)
+        display = t.name
+        cols = []
+        for c in (t.columns or []):
+            col = '  %s %s' % (c.name, c.type_text or c.type_name or 'string')
+            if c.comment:
+                col += " COMMENT '%s'" % c.comment.replace("'", "''")
+            cols.append(col)
+        if not cols:
+            raise ValueError('table %s has no columns' % aid)
+        body = ('CREATE TABLE IF NOT EXISTS ${var.citizen_catalog}.${var.citizen_schema}.%s (\n%s\n)\nUSING DELTA;\n'
+                % (t.name, ',\n'.join(cols)))
+        res = ('resources:\n  jobs:\n    %s:\n      name: ${var.citizen_schema}-ddl-%s\n'
+               '      schedule:\n        quartz_cron_expression: "0 0 3 * * ?"\n        timezone_id: UTC\n'
+               '      tasks:\n        - task_key: create_table\n          max_retries: 1\n          min_retry_interval_millis: 10000\n'
+               '          sql_task:\n            file:\n              path: ../src/%s/%s.sql\n            warehouse_id: ${var.warehouse_id}\n'
+               '      queue:\n        enabled: true\n') % (key, t.name, key, t.name)
+        warns = ['the DDL creates the table EMPTY in staging/prod - no data is copied',
+                 'reference the table in dashboards as <project-schema>.%s (two-part name) so each target catalog resolves it' % t.name]
+        if (t.table_constraints or []) or (t.cluster_by or []) or (t.properties or {}):
+            warns.append('constraints, clustering or table properties on the sandbox table are not carried over by the simple DDL export')
+        return display, {'%s/%s.sql' % (key, t.name): body.encode()}, res, warns
     if kind == 'job':
         try:
             j = w.jobs.get(int(aid))
@@ -462,8 +532,8 @@ def build_project_bundle(dom, project, chosen, owner, backup, tester=''):
                            % (owner, backup, ('tester: %s\n' % tester) if tester else '', dom, project, dom, name)).encode()}
     assets, res_files, notes = [], [], []
     for kind, aid in chosen:
-        base = slug(aid if kind == 'app' else aid.rsplit('/', 1)[-1].split('.')[0] if kind == 'dashboard' else aid)
-        key = {'job': 'job_%s' % base, 'pipeline': 'pipeline_%s' % base}.get(kind, base)
+        base = slug(aid if kind == 'app' else aid.rsplit('/', 1)[-1].split('.')[0] if kind == 'dashboard' else (aid.rsplit('.', 1)[-1] if kind == 'table' else aid))
+        key = {'job': 'job_%s' % base, 'pipeline': 'pipeline_%s' % base, 'table': 'table_%s' % base}.get(kind, base)
         display, src, res, warns = export_asset(w, kind, aid, key)
         notes += ['%s (%s): %s' % (display, kind, x) for x in warns]
         assets.append((kind, aid, key))
@@ -600,6 +670,85 @@ def _norm(path, data):
     return data
 
 
+def _uc_rest(wc, method, path, body=None):
+    return requests.request(method, '%s/api/2.1/unity-catalog%s' % (wc.config.host.rstrip('/'), path),
+                            headers=wc.config.authenticate(), json=body, timeout=30)
+
+
+def uc_grant(w, securable, full_name, principal, privileges):
+    '''PUT a Unity Catalog grant; the builder token is tried first, then the portal
+    service principal, because catalog-level rights often sit with the portal SP.'''
+    detail = 'not attempted'
+    for wc in (w, WorkspaceClient()):
+        try:
+            r = _uc_rest(wc, 'PUT', '/permissions/%s/%s' % (securable, full_name),
+                         {'changes': [{'principal': principal, 'privileges': privileges}]})
+            if r.status_code in (200, 201):
+                return True, 'granted'
+            detail = 'HTTP %s %s' % (r.status_code, r.text[:150])
+        except Exception as e:
+            detail = str(e)
+    return False, detail
+
+
+def uc_revoke(w, securable, full_name, principal):
+    '''Best-effort removal of all privileges a principal holds on a securable (an
+    empty privilege list clears them); builder token first, then the portal SP.'''
+    detail = 'not attempted'
+    for wc in (w, WorkspaceClient()):
+        try:
+            r = _uc_rest(wc, 'PUT', '/permissions/%s/%s' % (securable, full_name),
+                         {'changes': [{'principal': principal, 'privileges': []}]})
+            if r.status_code in (200, 201):
+                return True, 'revoked'
+            detail = 'HTTP %s %s' % (r.status_code, r.text[:150])
+        except Exception as e:
+            detail = str(e)
+    return False, detail
+
+
+def grant_space(w, dom, c, project):
+    '''Grants for a project space: the builder group may read silver/gold and work inside the project schema
+    (write stays inside it). Idempotent. Returns [(what, status, detail)].'''
+    s = slug(project)
+    cat = 'sandbox_%s' % dom
+    out = []
+    ok, why = uc_grant(w, 'schema', '%s.%s' % (cat, s), c['builders'], ['USE_SCHEMA', 'SELECT', 'CREATE', 'MODIFY'])
+    out.append(('Schema grants', 'granted' if ok else 'failed',
+                '%s on %s.%s for %s' % ('USE_SCHEMA, SELECT, CREATE, MODIFY', cat, s, c['builders']) if ok else why))
+    for ref in ('silver', 'gold'):
+        if _uc_rest(w, 'GET', '/catalogs/%s' % ref).status_code != 200:
+            out.append(('Read on %s' % ref, 'skipped', 'catalog %s does not exist in this workspace' % ref))
+            continue
+        ok, why = uc_grant(w, 'catalog', ref, c['builders'], ['USE_CATALOG', 'SELECT'])
+        out.append(('Read on %s' % ref, 'granted' if ok else 'failed', c['builders'] if ok else why))
+    return out
+
+
+def create_git_folder(repo, project, owner):
+    '''Create dev/<project>/ in the domain repo: PUT a placeholder README to main via the
+    contents API (the same mechanism open_project_pr uses). Returns (path_or_None, error_or_None).'''
+    h = _gh_headers()
+    if not h:
+        return None, 'No GITHUB_TOKEN is configured on the portal app, so the git folder was not created.'
+    s = slug(project)
+    api = 'https://api.github.com/repos/' + repo
+    pth = 'dev/%s/README.md' % s
+    if requests.get(api + '/contents/' + pth + '?ref=main', headers=h, timeout=30).status_code == 200:
+        return None, None
+    body = ('# %s\n\nProject space created from the Promote portal.\n\n'
+            '* Sandbox schema: `sandbox_<domain>.%s` (schema = project name)\n'
+            '* Everything for this project lives under `dev/%s/`\n'
+            '* Owner: %s\n\nOne pull request per project promotes these assets to prod.\n'
+            % (project, s, s, owner)).encode()
+    r = requests.put(api + '/contents/' + pth, headers=h, timeout=30,
+                     json={'message': 'Create project space %s from the Promote portal' % s,
+                           'content': base64.b64encode(body).decode(), 'branch': 'main'})
+    if r.status_code in (200, 201):
+        return pth, None
+    return None, 'creating the git folder failed: HTTP %s %s' % (r.status_code, r.text[:200])
+
+
 def open_project_pr(repo, name, files, title, body, existing=None):
     h = _gh_headers()
     if not h:
@@ -662,8 +811,44 @@ def merge_pr(repo, number):
     return r.status_code == 200, r.json().get('message', ''), mergeable
 
 
+# ------------------------------------------------------------------ project members (membership record)
+def project_members(repo, project):
+    '''The membership record dev/<project>/members.yml: {owner, members, writers}, or None when absent.'''
+    h = _gh_headers()
+    if not h:
+        return None
+    r = requests.get('https://api.github.com/repos/%s/contents/dev/%s/members.yml' % (repo, slug(project)),
+                     headers=h, params={'ref': 'main'}, timeout=30)
+    if r.status_code != 200:
+        return None
+    try:
+        doc = yaml.safe_load(base64.b64decode(r.json()['content']).decode()) or {}
+    except Exception:
+        return None
+    return dict(owner=(doc.get('owner') or '').strip(),
+                members=sorted({(m or '').strip() for m in (doc.get('members') or []) if (m or '').strip()}, key=lambda x: x.lower()),
+                writers=[(m or '').strip() for m in (doc.get('writers') or []) if (m or '').strip()])
+
+
+def write_project_members(repo, project, owner, members, writers):
+    '''Create or update dev/<project>/members.yml on main. Returns (ok, error).'''
+    h = _gh_headers()
+    if not h:
+        return False, 'No GITHUB_TOKEN is configured on the portal app, so the membership record was not written.'
+    api = 'https://api.github.com/repos/%s/contents/dev/%s/members.yml' % (repo, slug(project))
+    doc = yaml.safe_dump({'owner': owner, 'members': list(members), 'writers': list(writers)},
+                         sort_keys=False, default_flow_style=False)
+    payload = {'message': 'Update project members for %s' % slug(project),
+               'content': base64.b64encode(doc.encode()).decode(), 'branch': 'main'}
+    r = requests.get(api, headers=h, params={'ref': 'main'}, timeout=30)
+    if r.status_code == 200:
+        payload['sha'] = r.json()['sha']
+    put = requests.put(api, headers=h, json=payload, timeout=30)
+    return (put.status_code in (200, 201)), 'HTTP %s %s' % (put.status_code, put.text[:200])
+
+
 # ------------------------------------------------------------------ pages
-TABS = [('/', 'Projects'), ('/promote', 'Promote'), ('/releases', 'Releases and rollback'), ('/status', 'Status')]
+TABS = [('/', 'Projects'), ('/members', 'Members'), ('/promote', 'Promote'), ('/releases', 'Releases and rollback'), ('/status', 'Status')]
 PAGE = '''<!doctype html><html><head><meta charset=utf-8><title>Promote portal v2</title>
 <style>body{font:15px Arial;margin:0;background:#f4f1fd;color:#262b3d}header{background:#10163f;color:#fff;padding:14px 28px;font-size:20px;font-weight:700}
 main{max-width:980px;margin:16px auto 24px;padding:0 20px}.card{background:#fff;border:2px solid #8b5cf6;border-radius:14px;padding:18px 22px;margin-bottom:18px}
@@ -758,8 +943,17 @@ def project_create():
     if not name or len(name) > 40:
         return page('<div class=card><p class=fail>Give the project a short name (letters, numbers, hyphens).</p><a href=/>Back</a></div>', cur='/')
     done = create_project(w, dom, name, user)
+    done += grant_space(w, dom, c, name)
+    pth, gerr = create_git_folder(c['repo'], name, user)
+    done.append(('Git folder', 'failed' if gerr else ('created' if pth else 'exists'),
+                 gerr or 'dev/%s/ in %s' % (name, c['repo'])))
+    if not gerr and project_members(c['repo'], name) is None:
+        okm, em = write_project_members(c['repo'], name, user, [], [])
+        done.append(('Members record', 'created' if okm else 'failed',
+                     'dev/%s/members.yml (owner %s); add colleagues on the Members tab' % (name, user) if okm else em))
+    rows_ok = ('created', 'exists', 'ready', 'granted', 'skipped')
     rows = ''.join('<tr><td>%s</td><td class=%s>%s</td><td>%s</td></tr>' % (
-        what, 'pass' if st in ('created', 'exists', 'ready') else 'fail', st, detail) for what, st, detail in done)
+        what, 'pass' if st in rows_ok else 'fail', st, detail) for what, st, detail in done)
     return page('<div class=card><h2>Project %s</h2><table><tr><th></th><th>State</th><th>Where</th></tr>%s</table>'
                 '<p><small>Save dashboards and pipelines in the folder. Name apps and jobs <code>%s-&lt;name&gt;</code>. '
                 'Then open the Promote tab.</small></p><p><a href="/promote?project=%s">Go to Promote</a> · <a href=/>Projects</a></p></div>'
@@ -779,7 +973,7 @@ def _selected_assets():
     chosen = []
     for v in request.form.getlist('asset'):
         kind, _, aid = v.partition(':')
-        if kind in ('dashboard', 'app', 'job', 'pipeline') and aid:
+        if kind in ('dashboard', 'app', 'job', 'pipeline', 'table') and aid:
             chosen.append((kind, aid))
     return chosen
 
@@ -823,7 +1017,16 @@ def _promote_form(w, user, dom, c, action, project='', err=''):
 
 def _do_promote(w, user, dom, c, project, chosen, cur):
     me, owner, backup, tester = _intake(w, dom)
+    # a member promoting still records the project's original Owner
+    memb = project_members(c['repo'], slug(project))
+    owner_note = None
+    if memb and memb['owner']:
+        if (owner or '').lower() != memb['owner'].lower():
+            owner_note = 'Owner stays %s (recorded in dev/%s/members.yml); this change was promoted by %s.' % (memb['owner'], slug(project), user)
+        owner = memb['owner']
     name, files, notes = build_project_bundle(dom, project, chosen, owner, backup or 'pending', tester)
+    if owner_note:
+        notes.insert(0, owner_note)
     existing = project_files(c['repo'], name)
     if existing:
         kept = {p: b for p, (b, _) in existing.items() if not p.startswith('src/')}
@@ -839,11 +1042,11 @@ def _do_promote(w, user, dom, c, project, chosen, cur):
         return page(head + '<div class=card><p class=fail>%d blocking finding(s). Fix them in the Sandbox and try again.</p>%s</div>' % (len(errs), results_table(results)), cur=cur)
     num, url = open_project_pr(c['repo'], name, files,
                                '%s: %s (%d assets)' % ('Update' if existing else 'Promote', project, len(chosen)),
-                               'Opened by the Promote portal v2.\n\nProject: %s, domain %s. Assets: %s. Owner: %s. Backup: %s.\n'
-                               'Layout: catalog staging_%s / prod_%s, schema %s (project name) in staging (ws %s) and prod (ws %s).\n'
-                               'Pre-flight checks passed in the portal.' % (
-                                   project, dom, ', '.join('%s %s' % (k, a) for k, a in chosen), owner, backup,
-                                   dom, dom, name, WORKSPACES['staging']['ws_id'], WORKSPACES['prod']['ws_id']),
+                                'Opened by the Promote portal v2 (promoted by %s).\n\nProject: %s, domain %s. Assets: %s. Owner: %s. Backup: %s.\n'
+                                'Layout: catalog staging_%s / prod_%s, schema %s (project name) in staging (ws %s) and prod (ws %s).\n'
+                                'Pre-flight checks passed in the portal.' % (
+                                    user, project, dom, ', '.join('%s %s' % (k, a) for k, a in chosen), owner, backup,
+                                    dom, dom, name, WORKSPACES['staging']['ws_id'], WORKSPACES['prod']['ws_id']),
                                existing=existing)
     if url:
         who = 'As a domain lead you can approve and merge it on the Releases tab' if is_lead(user) else 'The domain leads (%s) approve and merge it on the Releases tab' % ', '.join(sorted(DOMAIN_LEADS))
@@ -892,6 +1095,113 @@ def change_tab():
 @app.route('/change', methods=['POST'])
 def change_submit():
     return promote_submit()
+
+
+# ------------------------------------------------------------------ Members (project membership)
+@app.route('/members', methods=['GET'])
+def members_tab():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/members')
+    projects = list_projects(w, dom)
+    sel = request.args.get('project', '').strip()
+    body = ['<div class=card><h2>Project members</h2>'
+            '<form method=get><select name=project><option value="">choose project</option>%s</select> '
+            '<button class=btn>Show</button></form>'
+            '<p><small>The owner adds colleagues from the %s builder group. A member can read the project schema '
+            '(write too, as a co-builder) and can promote any member&#39;s assets into the project; the bundle keeps '
+            'the original Owner and domain leads still approve the pull request.</small></p></div>'
+            % (''.join('<option%s>%s</option>' % (' selected' if p == sel else '', p) for p in projects), c['builders'])]
+    if sel:
+        s = slug(sel)
+        memb = project_members(c['repo'], s)
+        if memb is None:
+            memb = dict(owner=user, members=[], writers=[])
+            body.append('<div class=card><h2>%s</h2><p class=warn>No membership record in <code>dev/%s/members.yml</code> '
+                        '- the first member you add makes you the recorded owner.</p></div>' % (sel, s))
+        can = (user or '').lower() == (memb['owner'] or '').lower() or is_lead(user)
+        body.append('<div class=card><h2>%s</h2><p>Owner: <b>%s</b>%s &middot; Members: %d</p>'
+                    '<table><tr><th>Member</th><th>Schema grants</th><th></th></tr>' % (
+                        sel, memb['owner'], ' (you)' if (user or '').lower() == (memb['owner'] or '').lower() else '',
+                        len(memb['members'])))
+        wri = {x.lower() for x in memb['writers']}
+        for m in memb['members']:
+            grants = 'USE_SCHEMA, SELECT, CREATE, MODIFY (co-builder)' if m.lower() in wri else 'USE_SCHEMA, SELECT (read)'
+            rem = ('<form method=post action=/members_remove><input type=hidden name=project value="%s">'
+                   '<input type=hidden name=member value="%s"><button class=btn>Remove</button></form>' % (s, m)) if can else ''
+            body.append('<tr><td>%s</td><td><small>%s</small></td><td>%s</td></tr>' % (m, grants, rem))
+        body.append('</table>')
+        if can:
+            taken = {(memb['owner'] or '').lower()} | {x.lower() for x in memb['members']}
+            cands = [x for x in group_members(w, c['builders'], user) if x.lower() not in taken]
+            body.append('<form method=post action=/members_add><input type=hidden name=project value="%s">'
+                        '<p>Add member <select name=member>%s</select> '
+                        '<label><input type=checkbox name=cobuilder value=1> co-builder (write)</label> '
+                        '<button class=btn>Add member and grant</button></p></form>'
+                        % (s, ''.join('<option>%s</option>' % x for x in cands) or '<option value="">no one left in %s</option>' % c['builders']))
+        else:
+            body.append('<p><small>Only the owner (%s) or a domain lead manages members.</small></p>' % memb['owner'])
+        body.append('</div>')
+    return page(''.join(body), cur='/members')
+
+
+@app.route('/members_add', methods=['POST'])
+def members_add():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/members')
+    s = slug(request.form.get('project', ''))
+    member = request.form.get('member', '').strip()
+    co = request.form.get('cobuilder') == '1'
+    memb = project_members(c['repo'], s) or dict(owner=user, members=[], writers=[])
+    errs = []
+    if not s or not member:
+        errs.append('pick a project and a member')
+    if member and member.lower() == (memb['owner'] or '').lower():
+        errs.append('%s is already the owner' % member)
+    if member and member.lower() not in {x.lower() for x in group_members(w, c['builders'], user)}:
+        errs.append('%s is not in the %s builder group' % (member, c['builders']))
+    if not errs and not ((user or '').lower() == (memb['owner'] or '').lower() or is_lead(user)):
+        errs.append('only the owner or a domain lead manages members')
+    if errs:
+        return page('<div class=card><h2>Add member</h2><p class=fail>%s</p><p><a href=/members?project=%s>Back</a></p></div>'
+                    % ('; '.join(errs), s), cur='/members')
+    crew = sorted(set(memb['members'] + [member]), key=lambda x: x.lower())
+    writers = [x for x in memb['writers'] if x.lower() != member.lower()] + ([member] if co else [])
+    ok, why = write_project_members(c['repo'], s, memb['owner'], crew, writers)
+    privs = ['USE_SCHEMA', 'SELECT'] + (['CREATE', 'MODIFY'] if co else [])
+    gok, gwhy = uc_grant(w, 'schema', 'sandbox_%s.%s' % (dom, s), member, privs)
+    state = ('<p class=pass>Membership saved to <code>dev/%s/members.yml</code> (owner %s).</p>' % (s, memb['owner'])
+             if ok else '<p class=fail>Could not save the membership record: %s</p>' % why)
+    state += (('<p class=pass>Granted %s on <code>sandbox_%s.%s</code> to %s.</p>' % (', '.join(privs), dom, s, member)) if gok
+              else '<p class=warn>Grant failed - ask a domain lead to apply it: %s</p>' % gwhy)
+    return page('<div class=card><h2>%s: member added</h2>%s<p><a href=/members?project=%s>Back to members</a> &middot; '
+                '<a href=/promote?project=%s>Promote</a></p></div>' % (s, state, s, s), cur='/members')
+
+
+@app.route('/members_remove', methods=['POST'])
+def members_remove():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/members')
+    s = slug(request.form.get('project', ''))
+    member = request.form.get('member', '').strip()
+    memb = project_members(c['repo'], s) or dict(owner=user, members=[], writers=[])
+    if not ((user or '').lower() == (memb['owner'] or '').lower() or is_lead(user)):
+        return page('<div class=card><p class=fail>Only the owner or a domain lead manages members.</p></div>', cur='/members')
+    crew = [m for m in memb['members'] if m.lower() != member.lower()]
+    writers = [x for x in memb['writers'] if x.lower() != member.lower()]
+    ok, why = write_project_members(c['repo'], s, memb['owner'], crew, writers)
+    rok, rwhy = uc_revoke(w, 'schema', 'sandbox_%s.%s' % (dom, s), member)
+    state = ('<p class=pass>%s removed from the membership record.</p>' % member if ok
+             else '<p class=fail>Could not update the record: %s</p>' % why)
+    state += (('<p class=pass>Schema grants for %s revoked.</p>' % member) if rok
+              else '<p class=warn>Revoke failed - grants may linger until a lead clears them: %s</p>' % rwhy)
+    return page('<div class=card><h2>%s: member removed</h2>%s<p><a href=/members?project=%s>Back to members</a></p></div>'
+                % (s, state, s), cur='/members')
 
 
 # ------------------------------------------------------------------ Releases (lead approval)

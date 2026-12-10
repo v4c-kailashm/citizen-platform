@@ -59,3 +59,16 @@ and is promoted with ONE pull request.
    their own workspaces with their own client id and secret.
 6. Jobs that reference pipelines by id are rewritten to
    ${resources.pipelines.<key>.id}; promote the pipeline in the same project.
+
+## Source of truth and deploy
+
+The portal's code lives here, in `portal/` on `main`. The copy in the sandbox workspace is a deploy of this folder:
+change it through a pull request, then run `portal/deploy.sh <profile>` from an up-to-date `main`. Do not edit the
+workspace copy in place; the next deploy overwrites it.
+
+## Request a space
+
+`Projects` tab, `Create project`: one action creates the sandbox folder `/Projects/<domain>/<project>`, the schema
+`sandbox_<domain>.<project>`, the grants (builder group: read on silver and gold, write inside the project schema), the
+Git folder `dev/<project>/` in the domain repo and the membership record `dev/<project>/members.yml`. The `Members` tab
+adds or removes colleagues (read, or write as a co-builder) with the matching grants.

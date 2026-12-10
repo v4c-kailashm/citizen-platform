@@ -29,10 +29,14 @@ class Signoff(unittest.TestCase):
         self.assertTrue(needs_signoff({"kind": "app"}, []))
         self.assertTrue(needs_signoff({"kind": "pipeline"}, []))
 
-    def test_workflow_gates_prod_on_signoff(self):
+    def test_workflow_validates_before_merge_and_gates_prod(self):
+        """v4: no permanent staging. The validation run (throwaway schema) is the pre-merge step; prod is gated by its environment."""
         wf = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "promote.yml").read_text(encoding="utf-8")
-        self.assertIn("environment: staging-signoff", wf)
-        self.assertIn("needs: [staging, signoff]", wf)
+        self.assertIn("run_sandbox_validation.py", wf)
+        self.assertIn("github.event_name == 'pull_request'", wf)   # validation runs on the PR, before the merge
+        self.assertIn("environment: prod", wf)
+        self.assertNotIn("environment: staging", wf)               # no staging job, no staging-signoff gate
+        self.assertNotIn("-t staging", wf)
 
 
 if __name__ == "__main__":

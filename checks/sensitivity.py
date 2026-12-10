@@ -16,11 +16,16 @@ TAG = "sensitivity"
 def _from_unity_catalog(policy, bundle):
     from databricks.sdk import WorkspaceClient
 
-    warehouse = os.environ.get("DATABRICKS_WAREHOUSE_ID") or \
-        ((bundle.get("targets") or {}).get("staging") or {}).get("variables", {}).get("warehouse_id")
+    w = WorkspaceClient()
+    # The warehouse: set explicitly, else the first one in the workspace the checks authenticate to (the sandbox in v4),
+    # else the staging target's id (v3 callers, where the checks ran against the staging workspace).
+    warehouse = os.environ.get("DATABRICKS_WAREHOUSE_ID")
+    if not warehouse:
+        warehouse = next((x.id for x in w.warehouses.list()), None)
+    if not warehouse:
+        warehouse = ((bundle.get("targets") or {}).get("staging") or {}).get("variables", {}).get("warehouse_id")
     if not warehouse:
         raise RuntimeError("no SQL warehouse id to read Unity Catalog column tags")
-    w = WorkspaceClient()
     out = {}
     for cat in policy.get("gold_catalogs", []):
         res = w.statement_execution.execute_statement(

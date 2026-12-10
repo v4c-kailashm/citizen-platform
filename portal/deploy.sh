@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Deploy the portal from Git to the sandbox workspace. The workspace copy is a deploy of this folder, never edited in place.
-# Usage: portal/deploy.sh <databricks-profile>      (run from the repo root, on an up-to-date main)
+# Deploy the portal from its Git folder in the sandbox workspace.
+# The app's source is /Workspace/Shared/citizen-platform/portal, a Git folder linked to this repo. Deploying =
+# pull the branch in that folder, then redeploy the app. Nobody edits the files there without committing them.
+# Usage: portal/deploy.sh <databricks-profile> [branch]      (default branch: main)
 set -euo pipefail
-PROFILE="${1:?usage: portal/deploy.sh <databricks-profile>}"
-APP=promote-portal
-DEST="/Workspace/Users/kailash.s.malani@v4c.ai/citizen-platform-portal"
+PROFILE="${1:?usage: portal/deploy.sh <databricks-profile> [branch]}"
+BRANCH="${2:-main}"
+FOLDER="/Workspace/Shared/citizen-platform"
 export MSYS_NO_PATHCONV=1
-git diff --quiet HEAD -- portal || { echo "portal/ has uncommitted changes: commit them first"; exit 1; }
-databricks workspace import-dir portal "$DEST" --overwrite --profile "$PROFILE"
-databricks apps deploy "$APP" --source-code-path "$DEST" --profile "$PROFILE"
-echo "deployed $(git rev-parse --short HEAD) to $APP"
+databricks repos update "$FOLDER" --branch "$BRANCH" --profile "$PROFILE"
+databricks apps deploy promote-portal --source-code-path "$FOLDER/portal" --profile "$PROFILE"
+echo "deployed $BRANCH from $FOLDER to promote-portal"

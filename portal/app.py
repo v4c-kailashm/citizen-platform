@@ -1282,6 +1282,28 @@ def home():
     return page(body, cur='/')
 
 
+def project_folder_url(dom, project):
+    '''Link to the project's workspace folder: the place a builder saves dashboards and pipelines.'''
+    try:
+        oid = WorkspaceClient().workspace.get_status(project_folder(dom, project)).object_id
+        return '%s/browse/folders/%s' % (HOST.rstrip('/'), oid)
+    except Exception:
+        return '%s/browse' % HOST.rstrip('/')
+
+
+def build_panel(dom, c, project):
+    '''Where to work once the space exists: the folder, the schema, the naming rule, the Git folder, the next step.'''
+    s = slug(project)
+    return ('<div class=panel><h2>Start building</h2><ol>'
+            '<li><b>Workspace folder</b>: <a href="%s" target=_blank>open /Workspace%s</a>. Save your dashboards and pipelines here.</li>'
+            '<li><b>Tables</b>: write them to the schema <code>sandbox_%s.%s</code> (use it as the target schema of your pipelines).</li>'
+            '<li><b>Apps and jobs</b>: name them <code>%s-&lt;name&gt;</code>, so the portal can tell they belong to this project.</li>'
+            '<li><b>Code</b>: shared code goes in <a href="https://github.com/%s/tree/main/dev/%s" target=_blank>dev/%s/</a> of the domain repo.</li>'
+            '<li><b>When it works</b>: come back here, choose <a href="/promote?project=%s">Request promotion</a>, pick this project '
+            'and its assets are listed for you.</li></ol></div>'
+            % (project_folder_url(dom, s), project_folder(dom, s), dom, s, s, c['repo'], s, s, s))
+
+
 # ------------------------------------------------------------------ My spaces
 @app.route('/spaces')
 def spaces_page():
@@ -1291,9 +1313,10 @@ def spaces_page():
         return no_domain('/spaces')
     spaces = _my_space_list(c['repo'], user)
     rows = ''.join('<tr><td class=mono>%s</td><td><small>owner %s</small></td><td>%s</td><td><code>sandbox_%s.%s</code></td>'
-                   '<td><a class="btn ghost small" href="/promote?project=%s">Request promotion</a> '
+                   '<td><a class="btn ghost small" href="%s" target=_blank>Open folder</a> '
+                   '<a class="btn ghost small" href="/promote?project=%s">Request promotion</a> '
                    '<a class="btn ghost small" href="/members?project=%s">Members</a></td></tr>'
-                   % (p, o, chip('Active'), dom, p, p, p) for p, o in spaces)
+                   % (p, o, chip('Active'), dom, p, project_folder_url(dom, p), p, p) for p, o in spaces)
     body = ('<h1>My spaces</h1><p>One schema per project in <code>sandbox_%s</code>, one folder per project in <code>%s</code>.</p>'
             '<div class=panel><table class=data><tr><th>Project</th><th></th><th>Status</th><th>Schema</th><th></th></tr>%s</table></div>'
             '<p><a class=btn href=/space/request>Request a space</a></p>'
@@ -1375,6 +1398,8 @@ def space_request_submit():
         body.append('<div class=panel><p class=pass>Created:</p><ul>%s</ul></div>' % ul(msgs))
     if warns:
         body.append('<div class=panel><p class=warn>Notes:</p><ul>%s</ul></div>' % ul(warns))
+    if not errs:
+        body.append(build_panel(dom, c, s))
     body.append('<div class=panel><p>The project now maps to:</p>%s</div>' % mapping_table(dom, s))
     links = '<p><a class="btn ghost" href="/promote?project=%s">Request promotion</a> <a class="btn ghost" href=/spaces>Back to my spaces</a>' % s
     if rid:
@@ -1400,21 +1425,37 @@ def _selected_assets():
     return chosen
 
 
+def _my_projects(w, user, dom, c):
+    '''The projects this user may promote from: the spaces they own or belong to (membership record in the domain
+    repo) that also exist as a workspace project. A domain lead sees every project of the domain.'''
+    in_ws = set(list_projects(w, dom))
+    if is_lead(user):
+        return sorted(in_ws)
+    return sorted(p for p, _o in _my_space_list(c['repo'], user) if p in in_ws)
+
+
 def _promotion_form(w, user, dom, c, project='', err=''):
+    mine = _my_projects(w, user, dom, c)
     slug_p = slug(project)
-    in_ws = list_projects(w, dom)
-    if slug_p and slug_p in in_ws:
-        # a project with a workspace folder: its assets are the ones in the folder (dashboards, pipelines) and the apps
-        # and jobs named <project>-*, whoever created them
-        assets = project_assets(w, dom, slug_p)
-    else:
-        team = my_projects_members(c['repo'], user)   # co-members of every project this user owns or belongs to
-        assets = list_assets(w, user, dom, team)
+    opts = ''.join('<option%s>%s</option>' % (' selected' if p == slug_p else '', p) for p in mine)
+    if not slug_p or slug_p not in mine:
+        # Nothing is listed until a project is chosen: assets are promoted through their project, never loose.
+        picker = ("<select name=project onchange=\"if(this.value)location.href='/promote?project='+this.value\">"
+                  "<option value=''>choose a project</option>%s</select>" % opts)
+        msg = ('<p class=fail>%s is not one of your spaces.</p>' % slug_p) if slug_p else ''
+        none = '' if mine else '<p>You have no spaces yet. <a href=/space/request>Request a space</a>, build in it, then come back here.</p>'
+        return ('<div class=split><div><h1>Request promotion</h1>%s%s%s<label>Project</label>%s'
+                '<p><small>Choose the project to promote. Its assets are listed after you choose: the dashboards and pipelines in the '
+                'project folder, and the apps and jobs named after the project. Assets outside a project cannot be promoted.</small></p></div></div>'
+                % ('<p class=fail>%s</p>' % err if err else '', msg, none, picker))
+    assets = project_assets(w, dom, slug_p)
     rows = ''.join('<tr><td>%s</td><td>%s</td><td><small>%s</small></td>'
-                   '<td><input type=checkbox name=asset value="%s:%s" style="width:16px;height:16px;accent-color:#8b2fd6"></td></tr>'
+                   '<td><input type=checkbox name=asset value="%s:%s" checked style="width:16px;height:16px;accent-color:#8b2fd6"></td></tr>'
                    % (a['kind'], a['name'], a.get('creator') or user, a['kind'], a['id']) for a in assets)
-    projects = sorted(set(in_ws) | set(repo_projects(c['repo']) or []))
-    opts = ''.join('<option%s>%s</option>' % (' selected' if p == project else '', p) for p in projects)
+    if not assets:
+        rows = ('<tr><td colspan=4>No assets in <b>%s</b> yet. Save dashboards and pipelines in <code>/Workspace%s</code>, '
+                'name apps and jobs <code>%s-&lt;name&gt;</code>, then come back.</td></tr>' % (slug_p, project_folder(dom, slug_p), slug_p))
+    project = slug_p
     crit =''.join('<label class=check><input type=checkbox name=crit value="%s" checked> %s</label>' % (x, x) for x in DEFAULT_CRITERIA)
     out = ['<div class=split><div><h1>Request promotion</h1>']
     if err:
@@ -1512,10 +1553,15 @@ def promote_submit():
     user, dom, c = _ctx(w)
     if not c:
         return no_domain('/promote')
-    project = (request.form.get('project') or '').strip()
-    chosen = _selected_assets()
-    if not project or not chosen:
-        return page(_promotion_form(w, user, dom, c, project, err='Pick a project and at least one asset.'), cur='/promote')
+    project = slug(request.form.get('project') or '')
+    if not project or project not in _my_projects(w, user, dom, c):
+        return page(_promotion_form(w, user, dom, c, '', err='Choose one of your projects.'), cur='/promote')
+    # Only the project's own assets can be promoted, whatever the form says.
+    allowed = {(a['kind'], a['id']) for a in project_assets(w, dom, project)}
+    submitted = _selected_assets()
+    chosen = [x for x in submitted if x in allowed]
+    if not chosen:
+        return page(_promotion_form(w, user, dom, c, project, err='Tick at least one asset of this project.'), cur='/promote')
     return _do_promote(w, user, dom, c, project, chosen, request.form)
 
 

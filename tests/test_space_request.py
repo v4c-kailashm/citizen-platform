@@ -48,6 +48,18 @@ class SpaceRequest(unittest.TestCase):
         self.assertEqual(calls["store"][0]["status"], "Blocked")
 
 
+class GithubToken(unittest.TestCase):
+    def test_trailing_newline_is_stripped(self):
+        with mock.patch.dict("os.environ", {"GITHUB_TOKEN": "ghp_abc
+"}):
+            self.assertEqual(portal._gh_headers()["Authorization"], "Bearer ghp_abc")
+
+    def test_no_token_no_headers(self):
+        with mock.patch.dict("os.environ", {"GITHUB_TOKEN": " 
+"}):
+            self.assertIsNone(portal._gh_headers())
+
+
 class ValidationFromCI(unittest.TestCase):
     def run_(self, runs):
         def get(url, **k):

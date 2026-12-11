@@ -673,7 +673,9 @@ def adjudicate(results, dom):
 
 # ------------------------------------------------------------------ GitHub (service principal)
 def _gh_headers():
-    tok = os.environ.get('GITHUB_TOKEN')
+    # strip: a secret stored from a Windows shell can carry a trailing CR/LF, and requests then refuses the header and
+    # prints the whole token in the error
+    tok = (os.environ.get('GITHUB_TOKEN') or '').strip()
     return {'Authorization': 'Bearer ' + tok, 'Accept': 'application/vnd.github+json'} if tok else None
 
 

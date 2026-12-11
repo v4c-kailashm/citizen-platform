@@ -85,6 +85,7 @@ on:
   pull_request:
   push:
     branches: [main]
+    paths-ignore: ['dev/**']
 permissions:
   contents: read
 jobs:

@@ -88,6 +88,9 @@ on:
     paths-ignore: ['dev/**']
 permissions:
   contents: read
+concurrency:
+  group: promote-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   promote:
     uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v4

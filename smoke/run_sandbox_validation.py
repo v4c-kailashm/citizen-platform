@@ -76,12 +76,18 @@ try:
     rc = subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve().parent / "run_smoke.py"),
                          str(asset), "sandbox-validation"], env=env).returncode
 finally:
-    db.write_text(backup, encoding="utf-8")
+    # Destroy FIRST, while databricks.yml still holds the sandbox-validation target. Restoring the file before the destroy
+    # made it fail silently ("no such target") and left the deployed dashboards and apps behind.
     try:
-        subprocess.run(["databricks", "bundle", "destroy", "-t", "sandbox-validation", "--auto-approve"],
-                       cwd=asset, capture_output=True, text=True, timeout=600)
+        d = subprocess.run(["databricks", "bundle", "destroy", "-t", "sandbox-validation", "--auto-approve"],
+                           cwd=asset, capture_output=True, text=True, timeout=600)
+        if d.returncode != 0:
+            print("WARN bundle destroy failed (exit %d), deployed resources may linger: %s" % (d.returncode, (d.stdout + d.stderr)[-600:]))
+        else:
+            print("destroyed the validation deployment")
     except Exception as e:
         print("WARN bundle destroy did not finish (%s) - deployed resources may linger" % e)
+    db.write_text(backup, encoding="utf-8")
     try:
         w.schemas.delete(full_name="%s.%s" % (cat, schema))
         print("deleted throwaway schema %s.%s" % (cat, schema))

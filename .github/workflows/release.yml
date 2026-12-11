@@ -1,0 +1,45 @@
+# Release the platform: run the tests on main, tag the version, move the floating major tag.
+# Domain repos pin the floating tag (promote.yml@v4), so this is the only way a change reaches them, and only after the
+# tests pass. Run it from the Actions tab (Run workflow) after merging to main:
+#   version = 4.1.0  ->  creates v4.1.0 and moves v4 to the same commit.
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "New version, MAJOR.MINOR.PATCH (e.g. 4.1.0). The floating tag vMAJOR moves to it."
+        required: true
+permissions:
+  contents: write
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: main, fetch-depth: 0}
+      - name: Check the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::version must look like 4.1.0"; exit 1; }
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then echo "::error::tag v$VERSION already exists"; exit 1; fi
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install pyyaml sqlglot databricks-sdk flask requests "psycopg[binary]"
+      - run: python -m unittest discover -s tests
+      - name: Tag the release and move the floating major tag
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          MAJOR="${VERSION%%.*}"
+          git config user.name "citizen-platform release"
+          git config user.email "release@users.noreply.github.com"
+          git tag -a "v$VERSION" -m "citizen-platform $VERSION"
+          git tag -f -a "v$MAJOR" -m "citizen-platform $VERSION (floating major tag)"
+          git push origin "v$VERSION"
+          git push -f origin "v$MAJOR"
+          echo "Released v$VERSION; v$MAJOR now points at $(git rev-parse --short HEAD)" >> "$GITHUB_STEP_SUMMARY"

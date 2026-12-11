@@ -38,3 +38,5 @@ throwaway schema in the sandbox workspace and smoke-tested, then deleted). On me
 environment (the owner confirms) and the production deploy. `@v3` keeps the older sandbox -> staging -> sign-off -> prod path.
 
 Domains use a pinned tag, so they cannot weaken the checks. Release a change by merging to `main` and moving to a new tag.
+
+See [docs/WORKFLOWS.md](docs/WORKFLOWS.md) for what runs when, how the platform is released, and the settings the workflows rely on.

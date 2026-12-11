@@ -54,6 +54,8 @@ class WorkflowTemplate(unittest.TestCase):
         wf = yaml.safe_load(portal.PROMOTE_WORKFLOW)
         self.assertEqual(wf[True]["push"]["paths-ignore"], ["dev/**"])   # PyYAML reads the key "on" as True
         self.assertIn("promote.yml@v4", portal.PROMOTE_WORKFLOW)
+        # a newer push to the same pull request replaces the older run; runs on main queue instead of being cancelled
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", portal.PROMOTE_WORKFLOW)
 
 
 class SchemaOwner(unittest.TestCase):

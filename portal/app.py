@@ -36,7 +36,7 @@ principal's Postgres role). Every request and status change is recorded there
 and feeds the tracker counters; an in-memory fallback keeps the app usable
 when the store is unreachable.
 
-Checks: citizen-platform @ v3.
+Checks: citizen-platform @ v4.
 '''
 import base64
 import io
@@ -61,7 +61,7 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
 from databricks.sdk.service.workspace import ExportFormat
 
-PLATFORM_ZIP = 'https://github.com/v4c-kailashm/citizen-platform/archive/refs/tags/v3.zip'
+PLATFORM_ZIP = 'https://github.com/v4c-kailashm/citizen-platform/archive/refs/tags/v4.zip'
 HOST = 'https://dbc-bf541c80-c370.cloud.databricks.com'
 WAREHOUSES = {'prod': '8a837ab4a465d182'}   # prod SQL warehouse; staging removed - the validation run is the pre-merge gate
 DOMAIN_LEADS = {'vaishnavi.s.borkar@v4c.ai', 'kailash.s.malani@v4c.ai'}
@@ -89,11 +89,11 @@ permissions:
   contents: read
 jobs:
   promote:
-    uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v3
+    uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v4
     with:
-      staging_host: ${{ vars.DBX_STAGING_HOST }}
+      sandbox_host: ${{ vars.DBX_SANDBOX_HOST }}
+      sandbox_client_id: ${{ vars.DBX_SANDBOX_SP_CLIENT_ID }}
       prod_host: ${{ vars.DBX_PROD_HOST }}
-      staging_client_id: ${{ vars.DBX_STAGING_SP_CLIENT_ID }}
       prod_client_id: ${{ vars.DBX_PROD_SP_CLIENT_ID }}
     secrets: inherit
 
@@ -257,6 +257,118 @@ def list_assets(w, user, dom=None, creators=None):
     return sorted(out, key=lambda a: (a['kind'], a['name']))
 
 
+# ------------------------------------------------------------------ projects in the Sandbox
+# A project is created once, in the Sandbox, and everything the builder makes for it belongs to it:
+#   folder   /Workspace/Projects/<domain>/<project>   dashboards and pipeline sources are saved here; the builder group can edit
+#   schema   sandbox_<domain>.<project>                tables the project's assets write; promoted as staging_/prod_<domain>.<project>
+#   apps     named <project> or <project>-<something>   (apps have no folder and no tags)
+#   jobs     tag project=<project>, or named like apps
+# The Promote tab lists a project's assets together; anything outside a project cannot be promoted.
+PROJECTS_ROOT = '/Projects'
+
+
+def project_folder(dom, project):
+    return '%s/%s/%s' % (PROJECTS_ROOT, dom, slug(project))
+
+
+def _belongs_by_name(project, name):
+    n = (name or '').lower()
+    p = slug(project)
+    return (n == p or n.startswith(p + '-')) and not n.endswith(('-stg', '-prod'))
+
+
+def list_projects(w, dom):
+    '''Names of the projects in the domain: the folders under /Projects/<domain>.'''
+    try:
+        return sorted(o.path.rsplit('/', 1)[-1] for o in w.workspace.list('%s/%s' % (PROJECTS_ROOT, dom))
+                      if o.object_type and o.object_type.value == 'DIRECTORY')
+    except Exception:
+        return []
+
+
+def create_project(w, dom, project, user):
+    '''Idempotent. Returns [(what, status, detail)] so the page can show exactly what exists afterwards.'''
+    c = DOMAINS[dom]
+    s = slug(project)
+    out = []
+    folder = project_folder(dom, s)
+    try:
+        existed = True
+        try:
+            w.workspace.get_status(folder)
+        except Exception:
+            existed = False
+        w.workspace.mkdirs(folder)
+        oid = w.workspace.get_status(folder).object_id
+        from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
+        w.permissions.update(request_object_type='directories', request_object_id=str(oid), access_control_list=[
+            AccessControlRequest(group_name=c['builders'], permission_level=PermissionLevel.CAN_EDIT)])
+        out.append(('Folder', 'exists' if existed else 'created', '/Workspace' + folder + ' (%s can edit)' % c['builders']))
+    except Exception as e:
+        out.append(('Folder', 'failed', str(e)[:200]))
+    cat = WORKSPACES['sandbox']['catalog'].format(domain=dom)
+    try:
+        res = w.statement_execution.execute_statement(
+            warehouse_id=os.environ['DATABRICKS_WAREHOUSE_ID'], wait_timeout='50s',
+            statement="CREATE SCHEMA IF NOT EXISTS `%s`.`%s` COMMENT 'Project %s (%s), created by %s'" % (cat, s, s, dom, user))
+        ok = res.status.state.value == 'SUCCEEDED'
+        out.append(('Schema', 'ready' if ok else 'failed', '%s.%s' % (cat, s) if ok else str(res.status.error)[:200]))
+    except Exception as e:
+        out.append(('Schema', 'failed', str(e)[:200]))
+    return out
+
+
+def project_assets(w, dom, project):
+    '''The promotable assets that belong to the project: [dict(kind, id, name)].'''
+    s = slug(project)
+    folder = project_folder(dom, s)
+    out = []
+    try:
+        for o in w.workspace.list(folder, recursive=True):
+            t = o.object_type.value if o.object_type else ''
+            if t == 'DASHBOARD' and o.resource_id:
+                out.append(dict(kind='dashboard', id=o.path, name=o.path.rsplit('/', 1)[-1].replace('.lvdash.json', '')))
+            elif t == 'FILE' and '/transformations/' in o.path:
+                # a recursive listing yields files only, never directories: a pipeline is the folder above transformations/
+                src = o.path.split('/transformations/')[0]
+                out.append(dict(kind='pipeline', id=src, name=src.rsplit('/', 1)[-1]))
+    except Exception:
+        pass
+    try:
+        for a in w.apps.list():
+            if _belongs_by_name(s, a.name):
+                out.append(dict(kind='app', id=a.name, name=a.name))
+    except Exception:
+        pass
+    for wc in (w, WorkspaceClient()):
+        try:
+            found = False
+            for j in wc.jobs.list(limit=100):
+                tags = (j.settings.tags if j.settings and j.settings.tags else {}) or {}
+                if tags.get('project') == s or _belongs_by_name(s, j.settings.name if j.settings else ''):
+                    out.append(dict(kind='job', id=str(j.job_id), name=j.settings.name))
+                found = True
+            if found:
+                break
+        except Exception:
+            continue
+    seen, uniq = set(), []
+    for a in out:
+        k = (a['kind'], a['id'])
+        if k not in seen:
+            seen.add(k)
+            uniq.append(a)
+    return sorted(uniq, key=lambda a: (a['kind'], a['name']))
+
+
+def unassigned_assets(w, user, dom):
+    '''Assets the builder owns that are in no project of the domain: shown, but they cannot be promoted.'''
+    inside = set()
+    for p in list_projects(w, dom):
+        inside |= {(a['kind'], a['id']) for a in project_assets(w, dom, p)}
+    return [a for a in list_assets(w, user) if (a['kind'], a['id']) not in inside]
+
+
 def _download(w, path, source=False):
     '''Builder token first, then the portal service principal, so files created
     by project members can be exported too (home folders are owner-only).'''
@@ -273,12 +385,40 @@ def _download(w, path, source=False):
     raise err
 
 
-def export_asset(w, kind, aid, key):
-    '''Export one asset. Returns (display, src_files, resource_yaml, warnings).'''
+def unqualify_project_tables(body, dom, project):
+    '''A builder reads the project's tables by their sandbox name (sandbox_<domain>.<project>.<table>). That catalog does not
+    exist in staging or prod, so the promoted dashboard reads them unqualified: the bundle's dataset_catalog and
+    dataset_schema point each target at its own staging_/prod_<domain>.<project>. Returns (new body, number of references).'''
+    pat = re.compile(r"`?sandbox_%s`?\s*\.\s*`?%s`?\s*\." % (re.escape(dom), re.escape(project)), re.I)
+    try:
+        d = json.loads(body)
+    except Exception:
+        return body, 0
+    n = 0
+    for ds in d.get('datasets', []):
+        if 'queryLines' in ds:
+            new = []
+            for line in ds['queryLines']:
+                line, k = pat.subn('', line)
+                n += k
+                new.append(line)
+            ds['queryLines'] = new
+        elif isinstance(ds.get('query'), str):
+            ds['query'], k = pat.subn('', ds['query'])
+            n += k
+    return (json.dumps(d, indent=2).encode() if n else body), n
+
+
+def export_asset(w, kind, aid, key, scope=None):
+    '''Export one asset. Returns (display, src_files, resource_yaml, warnings). scope = (domain, project) of the project.'''
     warns = []
     if kind == 'dashboard':
         display = aid.rsplit('/', 1)[-1].replace('.lvdash.json', '')
         body = _download(w, aid, source=True)
+        if scope:
+            body, n = unqualify_project_tables(body, scope[0], scope[1])
+            if n:
+                warns.append('%d reference(s) to sandbox_%s.%s.<table> were made unqualified; each target reads its own staging_/prod_ copy of the project schema' % (n, scope[0], scope[1]))
         res = ('resources:\n  dashboards:\n    %s:\n      display_name: "%s"\n      file_path: ../src/%s/%s.lvdash.json\n'
                '      warehouse_id: ${var.warehouse_id}\n      dataset_catalog: ${var.citizen_catalog}\n'
                '      dataset_schema: ${var.citizen_schema}\n      embed_credentials: false\n') % (key, display, key, key)
@@ -293,8 +433,20 @@ def export_asset(w, kind, aid, key):
         for o in w.workspace.list(src, recursive=True):
             if o.object_type and o.object_type.value == 'FILE' and '__pycache__' not in o.path:
                 files['%s/%s' % (key, o.path[len(src):].lstrip('/'))] = _download(w, o.path)
-        res = ('resources:\n  apps:\n    %s:\n      name: ${var.app_%s}\n      description: %s\n      source_code_path: ../src/%s\n'
-               '      resources:\n        - name: warehouse\n          sql_warehouse:\n            id: ${var.warehouse_id}\n            permission: CAN_USE\n') % (key, key, a.name, key)
+        rlines = []
+        for r in (a.resources or []):
+            if r.sql_warehouse:
+                perm = r.sql_warehouse.permission.value if r.sql_warehouse.permission else 'CAN_USE'
+                rlines.append('        - name: %s\n          sql_warehouse:\n            id: ${var.warehouse_id}\n            permission: %s\n' % (r.name, perm))
+            elif getattr(r, 'postgres', None):
+                # One Lakebase project per environment: the bundle takes the branch and database per target.
+                rlines.append('        - name: %s\n          postgres:\n            branch: ${var.lakebase_branch}\n'
+                              '            database: ${var.lakebase_database}\n            permission: CAN_CONNECT_AND_CREATE\n' % r.name)
+            else:
+                warns.append('resource %s is not carried over (only SQL warehouse and Lakebase are supported); declare it by hand' % r.name)
+        scopes = ''.join('        - %s\n' % sc for sc in (a.user_api_scopes or []))
+        res = ('resources:\n  apps:\n    %s:\n      name: ${var.app_%s}\n      description: %s\n      source_code_path: ../src/%s\n%s'
+               '      resources:\n%s') % (key, key, a.name, key, ('      user_api_scopes:\n' + scopes) if scopes else '', ''.join(rlines))
         return a.name, files, res, warns
     if kind == 'pipeline':
         if not str(aid).isdigit():
@@ -303,12 +455,12 @@ def export_asset(w, kind, aid, key):
             display = aid.rsplit('/', 1)[-1]
             files, libs = {}, []
             for o in w.workspace.list(aid, recursive=True):
-                if o.object_type and o.object_type.value == 'FILE' and o.path.endswith('.py'):
+                if o.object_type and o.object_type.value == 'FILE' and o.path.endswith(('.py', '.sql')):
                     fname = o.path.rsplit('/', 1)[-1]
-                    files['%s/%s' % (key, fname)] = _download(w, o.path, source=True)
-                    libs.append('        - notebook:\n            path: ../src/%s/%s\n' % (key, fname))
+                    files['%s/%s' % (key, fname)] = _download(w, o.path)
+                    libs.append('        - file:\n            path: ../src/%s/%s\n' % (key, fname))
             res = ('resources:\n  pipelines:\n    %s:\n      name: %s\n      catalog: ${var.citizen_catalog}\n      schema: ${var.citizen_schema}\n'
-                   '      libraries:\n%s') % (key, display, ''.join(libs) or '        []\n')
+                   '      serverless: true\n      libraries:\n%s') % (key, display, ''.join(libs) or '        []\n')
             return display, files, res, ['pipeline id unknown (list API hides serverless pipelines); exported from the source folder %s' % aid]
         try:
             p = w.pipelines.get(int(aid))
@@ -331,7 +483,7 @@ def export_asset(w, kind, aid, key):
                 files['%s/%s' % (key, fname)] = body
                 libs.append('        - file:\n            path: ../src/%s/%s\n' % (key, fname))
         res = ('resources:\n  pipelines:\n    %s:\n      name: %s\n      catalog: ${var.citizen_catalog}\n      schema: ${var.citizen_schema}\n'
-               '      libraries:\n%s') % (key, display, ''.join(libs) or '        []\n')
+               '      serverless: true\n      libraries:\n%s') % (key, display, ''.join(libs) or '        []\n')
         if p.spec.catalog or p.spec.schema:
             warns.append('pipeline currently targets %s.%s in the Sandbox; the promoted bundle points it at ${var.citizen_catalog}.${var.citizen_schema}' % (p.spec.catalog, p.spec.schema))
         return display, files, res, warns
@@ -393,43 +545,77 @@ def _target_perms(assets, group):
     return ('    resources:\n' + '\n'.join(lines) + '\n') if lines else ''
 
 
-def _app_vars(assets):
+def _app_name(proj, key, env):
+    '''App names are workspace-global, lowercase, at most 30 characters; do not repeat the project name.'''
+    base = key if key.startswith(proj) else '%s-%s' % (proj, key)
+    return '%s-%s' % (base[:30 - len(env) - 1].rstrip('-'), env)
+
+
+def _app_vars(assets, proj):
     defs, stg, prd = [], [], []
     for kind, _aid, key in assets:
         if kind == 'app':
             defs.append('  app_%s:\n    description: App name for this target\n' % key)
-            stg.append('      app_%s: @PROJ@-%s-stg\n' % (key, key))
-            prd.append('      app_%s: @PROJ@-%s-prod\n' % (key, key))
+            stg.append('      app_%s: %s\n' % (key, _app_name(proj, key, 'stg')))
+            prd.append('      app_%s: %s\n' % (key, _app_name(proj, key, 'prod')))
     return ''.join(defs), ''.join(stg), ''.join(prd)
 
 
-def build_project_bundle(dom, project, chosen, owner, backup):
-    '''chosen: list of (kind, asset_id). Returns (name, files dict, notes).'''
+def _lakebase_vars(proj, env):
+    b = 'projects/%s-%s/branches/production' % (proj, env)
+    return '      lakebase_branch: %s\n      lakebase_database: %s/databases/databricks-postgres\n' % (b, b)
+
+
+def build_project_bundle(dom, project, chosen, owner, backup, tester=''):
+    '''chosen: list of (kind, asset_id). Returns (name, files dict, notes).
+    tester: the colleague who tries the asset in staging and signs off (required, and not the owner, for apps, pipelines and jobs).'''
     c = DOMAINS[dom]
     name = slug(project)
     w = client()
-    files = {'asset.yml': ('owner: %s\nbackup: %s\ndomain: %s\ntier: 1\nkind: project\nproject: %s\ncost_tag: %s-%s\n'
-                           % (owner, backup, dom, project, dom, name)).encode()}
+    files = {'asset.yml': ('owner: %s\nbackup: %s\n%sdomain: %s\ntier: 1\nkind: project\nproject: %s\ncost_tag: %s-%s\n'
+                           % (owner, backup, ('tester: %s\n' % tester) if tester else '', dom, project, dom, name)).encode()}
     assets, res_files, notes = [], [], []
     for kind, aid in chosen:
-        base = slug(aid if kind == 'app' else aid.rsplit('/', 1)[-1].split('.')[0] if kind == 'dashboard' else (aid.rsplit('.', 1)[-1] if kind == 'table' else aid))
+        if kind == 'dashboard':
+            base = slug(aid.rsplit('/', 1)[-1].split('.')[0])
+        elif kind == 'pipeline' and '/' in str(aid):
+            base = slug(str(aid).rstrip('/').rsplit('/', 1)[-1])      # a source folder: use its name, not the whole path
+        elif kind == 'table':
+            base = slug(aid.rsplit('.', 1)[-1])
+        else:
+            base = slug(aid)
         key = {'job': 'job_%s' % base, 'pipeline': 'pipeline_%s' % base, 'table': 'table_%s' % base}.get(kind, base)
-        display, src, res, warns = export_asset(w, kind, aid, key)
+        if key in [k for _kind, _aid, k in assets]:
+            key = '%s_%s' % (key, kind)          # an app and a dashboard of the same name must not share a folder or a key
+        display, src, res, warns = export_asset(w, kind, aid, key, scope=(dom, name))
         notes += ['%s (%s): %s' % (display, kind, x) for x in warns]
         assets.append((kind, aid, key))
         files.update({'src/' + p: b for p, b in src.items()})
         res_files.append((key, kind, res))
     for key, kind, res in res_files:
         files['resources/%s.%s.yml' % (key, kind)] = res.encode()
-    adefs, astg, aprd = _app_vars(assets)
-    astg = astg.replace('@PROJ@', name)
-    aprd = aprd.replace('@PROJ@', name)
+    adefs, astg, aprd = _app_vars(assets, name)
+    has_app = any(k == 'app' for k, _a, _k in assets)
+    pg_keys = [key for key, kind, res in res_files if kind == 'app' and '${var.lakebase_branch}' in res]
+    if pg_keys:
+        # Platform convention: one Lakebase project per app and environment, <app>-stg and <app>-prod,
+        # created at provisioning with the default production branch and database.
+        lb = pg_keys[0]
+        if len(pg_keys) > 1:
+            notes.append('more than one app uses Lakebase; the bundle wires them all to the project %s-stg / %s-prod' % (lb, lb))
+        adefs += '  lakebase_branch:\n    description: Lakebase branch for this target\n  lakebase_database:\n    description: Lakebase database for this target\n'
+        astg += _lakebase_vars(lb, 'stg')
+        aprd += _lakebase_vars(lb, 'prod')
+        files['asset.yml'] += b'lakebase_data: start_empty\n'
+    # A bundle that contains an app cannot use run_as (the app is owned by whoever deploys it),
+    # so CI signs in as the domain service principal instead.
+    prod_ra = '' if has_app else '    run_as:\n      service_principal_name: "%s"\n' % c['prod_sp']
     tmpl = ('bundle:\n  name: @NAME@\ninclude:\n  - resources/*.yml\nvariables:\n'
             '  warehouse_id:\n    description: SQL warehouse for this target\n'
             '  citizen_catalog:\n    description: Domain catalog for this target\n'
             '  citizen_schema:\n    description: Schema for this project (the project name)\n@APPDEFS@'
             'targets:\n'
-            '  prod:\n    mode: production\n    run_as:\n      service_principal_name: "@PROD_SP@"\n'
+            '  prod:\n    mode: production\n@PROD_RA@'
             '    workspace:\n@PROD_HOST_LINE@      root_path: /Workspace/citizen/@DOM@/prod/${bundle.name}\n@PROD_PERMS@'
             '    variables:\n      warehouse_id: @WH_PROD@\n      citizen_catalog: prod_@DOM@\n      citizen_schema: @SCHEMA@\n@APPPRD@')
     # Emit workspace.host only when it is actually known. When omitted, the bundle CLI
@@ -439,7 +625,7 @@ def build_project_bundle(dom, project, chosen, owner, backup):
     # schema, so the bundle has no staging target to deploy.
     prod_host = WORKSPACES['prod']['host']
     for a, b in {'@NAME@': name, '@DOM@': dom, '@SCHEMA@': name, '@WH_PROD@': WAREHOUSES['prod'],
-                 '@PROD_SP@': c['prod_sp'],
+                 '@PROD_RA@': prod_ra,
                  '@PROD_HOST_LINE@': ('      host: %s\n' % prod_host) if prod_host else '',
                  '@APPDEFS@': adefs, '@APPPRD@': aprd,
                  '@PROD_PERMS@': _target_perms(assets, c['consumers'])}.items():
@@ -450,7 +636,7 @@ def build_project_bundle(dom, project, chosen, owner, backup):
 
 # ------------------------------------------------------------------ platform rules (pinned tag)
 def load_platform():
-    dest = Path(tempfile.gettempdir()) / 'citizen-platform-v3'
+    dest = Path(tempfile.gettempdir()) / 'citizen-platform-v4'
     if not (dest / 'checks').exists():
         r = requests.get(PLATFORM_ZIP, timeout=60)
         r.raise_for_status()
@@ -612,6 +798,22 @@ def create_space(w, dom, c, user, project):
         ok, why = uc_grant(w, 'catalog', ref, c['builders'], ['USE_CATALOG', 'SELECT'])
         (msgs if ok else errs).append('read grant on catalog <code>%s</code> for %s: %s' % (ref, c['builders'], why))
     return msgs, warns, errs
+
+
+def create_project_folder(w, dom, c, project):
+    '''The shared workspace folder /Projects/<domain>/<project> where the builders save dashboards and pipelines; the
+    portal finds a project's assets there. Idempotent. Returns (message, error).'''
+    s = slug(project)
+    folder = project_folder(dom, s)
+    try:
+        w.workspace.mkdirs(folder)
+        oid = w.workspace.get_status(folder).object_id
+        from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
+        w.permissions.update(request_object_type='directories', request_object_id=str(oid), access_control_list=[
+            AccessControlRequest(group_name=c['builders'], permission_level=PermissionLevel.CAN_EDIT)])
+        return 'workspace folder <code>/Workspace%s</code> ready (%s can edit)' % (folder, c['builders']), None
+    except Exception as e:
+        return None, 'creating the project folder %s failed: %s' % (folder, str(e)[:200])
 
 
 def create_git_folder(repo, project, owner):
@@ -1119,7 +1321,11 @@ def space_request_submit():
         msgs.append('git folder <code>dev/%s/</code> created in %s (placeholder README on main)' % (s, c['repo']))
     else:
         msgs.append('git folder <code>dev/%s/</code> already existed in %s' % (s, c['repo']))
-    if not gerr:
+    fmsg, ferr = create_project_folder(w, dom, c, s)
+    (errs if ferr else msgs).append(ferr or fmsg)
+    if not gerr and project_members(c['repo'], s) is not None:
+        msgs.append('membership record <code>dev/%s/members.yml</code> already exists, left as it is' % s)
+    elif not gerr:
         okm, em = write_project_members(c['repo'], s, user, [], [])
         if okm:
             msgs.append('membership record <code>dev/%s/members.yml</code> seeded (owner %s, no members yet)' % (s, user))
@@ -1173,20 +1379,28 @@ def _selected_assets():
 
 
 def _promotion_form(w, user, dom, c, project='', err=''):
-    team = my_projects_members(c['repo'], user)   # co-members of every project this user owns or belongs to
-    assets = list_assets(w, user, dom, team)
+    slug_p = slug(project)
+    in_ws = list_projects(w, dom)
+    if slug_p and slug_p in in_ws:
+        # a project with a workspace folder: its assets are the ones in the folder (dashboards, pipelines) and the apps
+        # and jobs named <project>-*, whoever created them
+        assets = project_assets(w, dom, slug_p)
+    else:
+        team = my_projects_members(c['repo'], user)   # co-members of every project this user owns or belongs to
+        assets = list_assets(w, user, dom, team)
     rows = ''.join('<tr><td>%s</td><td>%s</td><td><small>%s</small></td>'
                    '<td><input type=checkbox name=asset value="%s:%s" style="width:16px;height:16px;accent-color:#8b2fd6"></td></tr>'
                    % (a['kind'], a['name'], a.get('creator') or user, a['kind'], a['id']) for a in assets)
-    projects = repo_projects(c['repo']) or []
+    projects = sorted(set(in_ws) | set(repo_projects(c['repo']) or []))
     opts = ''.join('<option%s>%s</option>' % (' selected' if p == project else '', p) for p in projects)
-    crit = ''.join('<label class=check><input type=checkbox name=crit value="%s" checked> %s</label>' % (x, x) for x in DEFAULT_CRITERIA)
+    crit =''.join('<label class=check><input type=checkbox name=crit value="%s" checked> %s</label>' % (x, x) for x in DEFAULT_CRITERIA)
     out = ['<div class=split><div><h1>Request promotion</h1>']
     if err:
         out.append('<p class=fail>%s</p>' % err)
     out.append(('<form method=post>'
                 '<div class=half><div><label>Project</label>'
-                '<select name=project><option value="">choose existing</option>%s</select></div>'
+                '<select name=project onchange="if(this.value)location.href=\'/promote?project=\'+this.value">'
+                '<option value="">choose existing</option>%s</select></div>'
                 '<div><label>Pull request (leave empty and the portal opens one)</label>'
                 '<input type=text name=pr_url placeholder="github.com/company/finance/pull/42"></div></div>'
                 '<label>What does it do?</label>'
@@ -1295,7 +1509,7 @@ def members_tab():
     user, dom, c = _ctx(w)
     if not c:
         return no_domain('/members')
-    projects = dev_projects(c['repo'])
+    projects = list_projects(w, dom)
     sel = request.args.get('project', '').strip()
     body = ['<div class=card><h2>Project members</h2>'
             '<form method=get><select name=project><option value="">choose project</option>%s</select> '
@@ -1561,7 +1775,7 @@ def request_decision(rid):
 
 # ------------------------------------------------------------------ validation run (throwaway schema)
 def _fetch_smoke_scripts(dest):
-    '''Pull the smoke gate scripts from citizen-platform main (the portal pins checks to tag v3,
+    '''Pull the smoke gate scripts from citizen-platform main (the portal pins checks to tag v4,
     but the validation gate lives on main).'''
     h = _gh_headers()
     if not h:
@@ -1575,6 +1789,34 @@ def _fetch_smoke_scripts(dest):
     return dest / 'run_sandbox_validation.py', None
 
 
+def _validation_from_ci(repo, pr_number):
+    '''Status of the CI validation run on the request's pull request: (status, detail).
+    The v4 workflow job "validate" deploys the bundle to a throwaway sandbox schema and smoke-tests it.'''
+    h = _gh_headers()
+    if not h or not pr_number:
+        return 'Not started', 'no GITHUB_TOKEN on the portal or no pull request on this request'
+    api = 'https://api.github.com/repos/%s' % repo
+    pr = requests.get('%s/pulls/%s' % (api, pr_number), headers=h, timeout=30)
+    if pr.status_code != 200:
+        return 'Not started', 'cannot read pull request %s: HTTP %s' % (pr_number, pr.status_code)
+    sha = pr.json()['head']['sha']
+    runs = requests.get('%s/commits/%s/check-runs' % (api, sha), headers=h, timeout=30).json().get('check_runs', [])
+    val = next((r for r in runs if 'validate' in (r.get('name') or '').lower()), None)
+    if not val:
+        return 'Waiting', 'CI has not started the validation job for this pull request yet'
+    if val.get('status') != 'completed':
+        return 'Running', val.get('html_url') or ''
+    ok = val.get('conclusion') == 'success'
+    secs = 0
+    try:
+        t = '%Y-%m-%dT%H:%M:%SZ'
+        secs = int((time.mktime(time.strptime(val['completed_at'], t)) - time.mktime(time.strptime(val['started_at'], t))))
+    except Exception:
+        pass
+    label = ('Passed in %d min %02d s' % (secs // 60, secs % 60)) if ok else 'Failed'
+    return label, val.get('html_url') or ''
+
+
 def _validation_worker(dom, repo, rid, project, chosen, owner, backup):
     wc = WorkspaceClient()   # the portal service principal does the heavy lifting
     t0 = time.time()
@@ -1584,7 +1826,11 @@ def _validation_worker(dom, repo, rid, project, chosen, owner, backup):
 
     try:
         if not shutil.which('databricks'):
-            fail('the databricks CLI is not available inside the portal app container - run the validation gate from CI or a terminal with the repo checkout')
+            # The app container has no Databricks CLI, so the validation run cannot start here. The same gate runs in CI
+            # on the pull request (job "validate" of the v4 workflow): report that result.
+            rec = store_get(wc, dom, rid) or {}
+            status, detail = _validation_from_ci(repo, rec.get('pr_number'))
+            store_update(wc, dom, rid, validation=dict(status=status, detail=detail, seconds=round(time.time() - t0)))
             return
         store_update(wc, dom, rid, validation=dict(status='Running'))
         name, files, notes = build_project_bundle(dom, project, [tuple(x) for x in chosen], owner, backup or 'pending')

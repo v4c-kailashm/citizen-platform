@@ -1,4 +1,5 @@
-"""Request a space: one action creates the sandbox folder and schema, the grants, the Git dev folder and the members record."""
+"""Request a space: one action creates the sandbox schema and grants, the project folder, the Git dev folder and the
+members record, and records a tracked request."""
 import sys
 import unittest
 from pathlib import Path
@@ -14,42 +15,58 @@ C = portal.DOMAINS["fieldops"]
 
 
 class SpaceRequest(unittest.TestCase):
-    def post(self, project, git=("dev/p/README.md", None), members=None):
-        calls = {"grants": [], "members": []}
-
-        def grant(w, securable, name, principal, privs):
-            calls["grants"].append((securable, name, principal, tuple(privs)))
-            return True, "granted"
-
-        with portal.app.test_request_context("/project", method="POST", data={"project": project}), \
+    def post(self, project="project-a", git=("dev/project-a/README.md", None), members=None, space_errs=()):
+        calls = {"members": [], "store": []}
+        with portal.app.test_request_context("/space/request", method="POST", data={"project": project}), \
              mock.patch.object(portal, "client", lambda: object()), \
              mock.patch.object(portal, "_ctx", lambda w: ("kailash.s.malani@v4c.ai", "fieldops", C)), \
-             mock.patch.object(portal, "create_project", lambda w, d, p, u: [("Folder", "created", "x"), ("Schema", "ready", "y")]), \
-             mock.patch.object(portal, "uc_grant", grant), \
-             mock.patch.object(portal, "_uc_rest", lambda *a, **k: mock.Mock(status_code=200)), \
+             mock.patch.object(portal, "create_space", lambda w, d, c, u, p: (["schema created"], [], list(space_errs))), \
+             mock.patch.object(portal, "create_project_folder", lambda w, d, c, p: ("folder ready", None)), \
              mock.patch.object(portal, "create_git_folder", lambda repo, p, o: git), \
              mock.patch.object(portal, "project_members", lambda repo, p: members), \
-             mock.patch.object(portal, "write_project_members", lambda *a: calls["members"].append(a) or (True, "")):
-            html = portal.project_create()
+             mock.patch.object(portal, "write_project_members", lambda *a: calls["members"].append(a) or (True, "")), \
+             mock.patch.object(portal, "store_ensure", lambda *a: None), \
+             mock.patch.object(portal, "store_add", lambda w, d, rec: calls["store"].append(rec) or "rid-1"):
+            html = portal.space_request_submit()
         return html, calls
 
     def test_one_request_creates_everything(self):
-        html, calls = self.post("project-a")
-        self.assertIn(("schema", "sandbox_fieldops.project-a", "sbx-fieldops", ("USE_SCHEMA", "SELECT", "CREATE", "MODIFY")), calls["grants"])
-        self.assertIn(("catalog", "gold", "sbx-fieldops", ("USE_CATALOG", "SELECT")), calls["grants"])
+        html, calls = self.post()
         self.assertEqual(calls["members"][0][1:4], ("project-a", "kailash.s.malani@v4c.ai", []))
-        for word in ("Folder", "Schema", "Git folder", "Members record"):
+        self.assertEqual(calls["store"][0]["status"], "Created")
+        for word in ("schema created", "folder ready", "dev/project-a/", "membership record"):
             self.assertIn(word, html)
-        self.assertNotIn("class=fail", html)
+        self.assertNotIn("problem(s)", html)
 
     def test_existing_record_is_not_overwritten(self):
-        _, calls = self.post("project-a", members={"owner": "x", "members": [], "writers": []})
+        _, calls = self.post(members={"owner": "x", "members": ["y"], "writers": []})
         self.assertEqual(calls["members"], [])
 
-    def test_git_failure_is_shown(self):
-        html, _ = self.post("project-a", git=(None, "No GITHUB_TOKEN"))
+    def test_git_failure_is_shown_and_tracked(self):
+        html, calls = self.post(git=(None, "No GITHUB_TOKEN"))
         self.assertIn("No GITHUB_TOKEN", html)
-        self.assertIn("class=fail", html)
+        self.assertEqual(calls["store"][0]["status"], "Blocked")
+
+
+class ValidationFromCI(unittest.TestCase):
+    def run_(self, runs):
+        def get(url, **k):
+            if "/pulls/" in url:
+                return mock.Mock(status_code=200, json=lambda: {"head": {"sha": "abc"}})
+            return mock.Mock(status_code=200, json=lambda: {"check_runs": runs})
+        with mock.patch.object(portal, "_gh_headers", lambda: {"Authorization": "x"}), mock.patch.object(portal.requests, "get", get):
+            return portal._validation_from_ci("v4c-kailashm/fieldops-assets", "13")
+
+    def test_passed(self):
+        st, url = self.run_([{"name": "promote / validate", "status": "completed", "conclusion": "success",
+                              "started_at": "2026-12-11T10:00:00Z", "completed_at": "2026-12-11T10:04:20Z", "html_url": "u"}])
+        self.assertEqual((st, url), ("Passed in 4 min 20 s", "u"))
+
+    def test_failed_running_and_missing(self):
+        self.assertEqual(self.run_([{"name": "promote / validate", "status": "completed", "conclusion": "failure",
+                                     "started_at": "2026-12-11T10:00:00Z", "completed_at": "2026-12-11T10:01:00Z"}])[0], "Failed")
+        self.assertEqual(self.run_([{"name": "promote / validate", "status": "in_progress"}])[0], "Running")
+        self.assertEqual(self.run_([{"name": "promote / checks", "status": "completed", "conclusion": "success"}])[0], "Waiting")
 
 
 if __name__ == "__main__":

@@ -45,7 +45,8 @@ def _has_app(ctx):
 def c02_bundle(ctx):
     b, problems = ctx["bundle"], []
     targets = (b or {}).get("targets", {})
-    for t in ("staging", "prod"):
+    # v4 has no permanent staging: prod is required, a staging target is checked only when a bundle still has one.
+    for t in ("prod",) + (("staging",) if "staging" in targets else ()):
         if t not in targets:
             problems.append("no '%s' target" % t)
             continue
@@ -120,8 +121,9 @@ def c07_paths(ctx):
     """Each target deploys under /Workspace/citizen/<domain>/<staging|prod>/<bundle>, so a service principal only reaches its own environment."""
     dom, name = ctx["meta"].get("domain"), (ctx["bundle"].get("bundle") or {}).get("name")
     problems = []
-    for t in ("staging", "prod"):
-        rp = ((ctx["bundle"].get("targets") or {}).get(t) or {}).get("workspace", {}).get("root_path", "")
+    tgts = ctx["bundle"].get("targets") or {}
+    for t in ("prod",) + (("staging",) if "staging" in tgts else ()):
+        rp = (tgts.get(t) or {}).get("workspace", {}).get("root_path", "")
         want = "/Workspace/citizen/%s/%s/%s" % (dom, t, "${bundle.name}")
         if rp != want and rp != "/Workspace/citizen/%s/%s/%s" % (dom, t, name):
             problems.append("%s deploys to %s, expected %s" % (t, rp or "(not set)", want))
@@ -187,19 +189,14 @@ def needs_signoff(meta, resources):
 
 
 def c10_tester(ctx):
-    """A tester is named, and is not the owner: nobody signs off their own work."""
-    if not needs_signoff(ctx["meta"], ctx["resources"]):
-        return Result("C10", "A tester signs off in staging", "error", True, "", "")
-    tester = str(ctx["meta"].get("tester") or "").strip().lower()
-    owner = str(ctx["meta"].get("owner") or "").strip().lower()
-    if not tester:
-        detail = "asset.yml has no tester"
-    elif tester == owner:
-        detail = "the tester is the owner (%s)" % tester
-    else:
-        detail = ""
-    return Result("C10", "A tester signs off in staging", "error", not detail, detail,
-                  "Name a colleague in asset.yml (tester:). They try the asset in staging and approve the staging-signoff step before production.")
+    """v4: the owner confirms on the promotion request, so a tester is optional. When asset.yml names one, it must not
+    be the owner: nobody signs off their own work."""
+    tester = str(ctx["meta"].get("tester") or "").strip().lower().split("@")[0]
+    owner = str(ctx["meta"].get("owner") or "").strip().lower().split("@")[0]
+    # Compare the person, not the spelling: kailash.s.malani and kailash.s.malani@v4c.ai are the same owner.
+    detail = "the tester is the owner (%s)" % tester if tester and tester == owner else ""
+    return Result("C10", "A named tester is not the owner", "error", not detail, detail,
+                  "Name a colleague in asset.yml (tester:), or leave it out: the owner confirms on the promotion request.")
 
 
 COMMON = [c01_metadata, c02_bundle, c03_secrets, c04_personal, c05_permissions, c06_embed, c07_paths, c08_audiences, c09_domain_data, c10_tester]

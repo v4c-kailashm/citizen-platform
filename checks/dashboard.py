@@ -144,8 +144,10 @@ def d05_warehouse(ctx):
 def d06_catalog_per_target(ctx):
     domain, problems = ctx["meta"].get("domain", ""), []
     res = _dash_resource(ctx)
-    # v2 layout: staging_<domain> on the staging workspace, prod_<domain> on the prod workspace
-    want = {"staging": "staging_%s" % domain, "prod": "prod_%s" % domain}
+    # prod_<domain> on the prod workspace; staging_<domain> only for a bundle that still has a staging target (v3)
+    want = {"prod": "prod_%s" % domain}
+    if "staging" in (ctx["bundle"].get("targets") or {}):
+        want["staging"] = "staging_%s" % domain
     for t, cat in want.items():
         got = _resolve(res.get("dataset_catalog"), t, ctx["bundle"])
         if got != cat:
@@ -154,4 +156,14 @@ def d06_catalog_per_target(ctx):
                   "Set dataset_catalog: ${var.citizen_catalog} and give staging and prod their own value: staging_<domain> and prod_<domain>.")
 
 
-DASHBOARD = [d01_valid, d02_sources, d03_sensitive, d04_star, d05_warehouse, d06_catalog_per_target]
+def d07_no_sandbox(ctx):
+    """The sandbox catalog does not exist in staging or prod. The portal makes the project's own tables unqualified;
+    a sandbox_ name that is still there points at another project's tables (or an upload), which will not be promoted with this one."""
+    hits = sorted({name for name, sql in _datasets(ctx) if re.search(r"sandbox_\w+", sql, re.I)})
+    return Result("D07", "No sandbox table is read once promoted", "error", not hits,
+                  ("dataset(s) still read a sandbox_ table: " + ", ".join(hits)) if hits else "",
+                  "Read only tables of this project (they are promoted with it), or approved gold. Put a table that another project owns "
+                  "through that project, or load the data into this project's schema.")
+
+
+DASHBOARD = [d01_valid, d02_sources, d03_sensitive, d04_star, d05_warehouse, d06_catalog_per_target, d07_no_sandbox]

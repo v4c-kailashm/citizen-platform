@@ -77,3 +77,26 @@ A Git folder does not pull or push by itself: edits not committed stay only in t
 `sandbox_<domain>.<project>`, the grants (builder group: read on silver and gold, write inside the project schema), the
 Git folder `dev/<project>/` in the domain repo and the membership record `dev/<project>/members.yml`. The `Members` tab
 adds or removes colleagues (read, or write as a co-builder) with the matching grants.
+
+## Pages (v4 design)
+
+`/` Home, `/spaces` My spaces, `/space/request` request a space, `/promote` request promotion (project, description,
+acceptance criteria, owner, assets), `/requests` and `/requests/<id>` status page (checks, validation run, agent review,
+owner decision), `/tracker`, `/members`. A project's assets are the dashboards and pipelines in
+`/Workspace/Projects/<domain>/<project>` plus the apps and jobs named `<project>-*`.
+
+The validation run is the CI job `validate` of the v4 workflow on the pull request (throwaway schema in the sandbox);
+the status page reads its result from GitHub. Checks come from citizen-platform tag `v4`.
+
+## What the app needs (configuration, not code)
+
+| Item | Where | Why |
+|---|---|---|
+| App resource `warehouse` (SQL warehouse, CAN_USE) | app resources | `DATABRICKS_WAREHOUSE_ID` |
+| App resource `github-token` (secret scope `promote-portal`, key `github-token`, READ) | app resources | `GITHUB_TOKEN`, opens and merges pull requests, creates Git folders |
+| User API scopes `sql`, `workspace.workspace`, `catalog.*`, `apps` | app | act as the signed-in builder |
+| Lakebase project `promote-portal-store`, endpoint enabled | Lakebase | request store (`portal.requests`); the app service principal has a Postgres role there |
+| Service principal rights | workspace | CAN_MANAGE on the store project, `USE`/`CREATE SCHEMA` on `sandbox_<domain>`, read on `gold` |
+
+`/health` reports `store: ok` when the Lakebase store is reachable. An update of the app replaces the whole spec, so
+always send resources and scopes together (see `portal/configure_app.sh`).

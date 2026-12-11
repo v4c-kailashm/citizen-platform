@@ -22,11 +22,11 @@ class Checks(unittest.TestCase):
         self.assertEqual(failed("good_app"), set())
 
     def test_bad_dashboard_blocks_on_expected_checks(self):
-        self.assertEqual(failed("bad_dashboard", "error"), {"C01", "C03", "C04", "C05", "C06", "D02", "D03", "D05", "D06"})
+        self.assertEqual(failed("bad_dashboard", "error"), {"C01", "C03", "C04", "C05", "C06", "D02", "D03", "D05", "D06", "D07"})
         self.assertEqual(failed("bad_dashboard", "warn"), {"D04"})
 
     def test_bad_app_blocks_on_expected_checks(self):
-        self.assertEqual(failed("bad_app", "error"), {"C03", "C04", "C05", "C10", "A01", "A03"})
+        self.assertEqual(failed("bad_app", "error"), {"C03", "C04", "C05", "A01", "A03"})
         self.assertEqual(failed("bad_app", "warn"), {"A02", "A04"})
 
     def test_environment_isolation_checks(self):
@@ -71,7 +71,7 @@ class ProjectKind(unittest.TestCase):
     def test_project_runs_dashboard_checks(self):
         _, results = run_all(self._project("bad_dashboard"))
         ids = {r.id for r in results if not r.ok}
-        self.assertTrue({"D02", "D03", "D05", "D06"} <= ids)
+        self.assertTrue({"D02", "D03", "D05", "D06", "D07"} <= ids)
 
     def test_project_runs_app_checks(self):
         _, results = run_all(self._project("bad_app"))

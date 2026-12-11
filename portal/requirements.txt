@@ -1,5 +1,6 @@
 flask==3.0.3
-databricks-sdk==0.40.0
+databricks-sdk==0.81.0
+psycopg[binary]==3.2.3
 requests==2.32.3
 pyyaml==6.0.2
 sqlglot==25.34.1

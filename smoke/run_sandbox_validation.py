@@ -55,12 +55,15 @@ try:
     w.schemas.create(catalog_name=cat, name=schema,
                      comment="throwaway validation schema for %s - deleted after the run" % project)
     doc = yaml.safe_load(backup)
-    # Start from the staging target's variables so every declared variable has a value (hosts, Lakebase paths...).
-    # Lakebase: the sandbox keeps its own project per app, named like the staging one with -sbx in place of -stg.
-    base_vars = dict((((doc.get("targets") or {}).get("staging") or {}).get("variables")) or {})
+    # Start from the variables of the staging target (older bundles) or the prod target (v4 bundles, no staging) so every
+    # declared variable has a value (hosts, Lakebase paths...). Lakebase: the sandbox keeps its own project per app,
+    # named like the staging or prod one with -sbx in place of -stg / -prod.
+    tgts = doc.get("targets") or {}
+    src = tgts.get("staging") or tgts.get("prod") or {}
+    base_vars = dict(src.get("variables") or {})
     for k, v in list(base_vars.items()):
         if k.startswith("lakebase_"):
-            base_vars[k] = re.sub(r"-stg(?=/|$)", "-sbx", str(v))
+            base_vars[k] = re.sub(r"-(stg|prod)(?=/|$)", "-sbx", str(v))
     doc.setdefault("targets", {})["sandbox-validation"] = {
         "mode": "production",
         "workspace": {"host": w.config.host,

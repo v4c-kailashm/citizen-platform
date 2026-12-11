@@ -17,9 +17,10 @@ class Signoff(unittest.TestCase):
         self.assertFalse(needs_signoff({"kind": "project"}, DASH))
         self.assertTrue(c10_tester(ctx({"kind": "project", "owner": "a"}, DASH)).ok)
 
-    def test_app_needs_tester(self):
+    def test_tester_is_optional_in_v4(self):
+        """The owner confirms on the promotion request, so a missing tester no longer blocks."""
         self.assertTrue(needs_signoff({"kind": "project"}, DASH + APP))
-        self.assertFalse(c10_tester(ctx({"kind": "project", "owner": "a"}, APP)).ok)
+        self.assertTrue(c10_tester(ctx({"kind": "project", "owner": "a"}, APP)).ok)
 
     def test_tester_is_not_owner(self):
         self.assertFalse(c10_tester(ctx({"kind": "project", "owner": "Ann", "tester": "ann"}, APP)).ok)

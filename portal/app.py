@@ -1,52 +1,69 @@
 '''Promote portal v2: project-based promotion of a builder Sandbox assets.
 
-Tabs:
-  Provision         add a project name, check it, and create the space: schema
-                    sandbox_<domain>.<project> with grants (read on silver/gold,
-                    write inside the project schema only) plus a dev/<project>/
-                    folder in the domain repo.
+Pages:
+  Home              hero + quick actions (Request a space, Request promotion)
+                    and three cards: My spaces, My requests, Tracker snapshot.
+  My spaces         the projects the signed-in user owns or belongs to, plus the
+                    "Request a space" form: schema sandbox_<domain>.<project> with
+                    grants (read on silver/gold, write inside the project schema
+                    only) plus a dev/<project>/ folder in the domain repo.
   Members           the project owner adds colleagues from the same sbx-<domain>
                     builder group as members: schema grants (read, or write as a
                     co-builder) and the right to promote each other's assets.
-  Promote           pick the project and any number of Sandbox assets
-                    (dashboards, apps, jobs, pipelines) -> ONE pull request.
-  Promote a change  update the assets of an existing project.
-  Releases          open pull requests; DOMAIN LEADS approve (merge) here.
-  Status            projects in the repo and where each one stands.
+  Request promotion pick the project and any number of Sandbox assets
+                    (dashboards, apps, jobs, pipelines, tables) plus acceptance
+                    criteria -> ONE pull request, recorded as a tracked request.
+                    (Updating an existing project uses the same form.)
+  My requests       every request with its status; each opens a status page:
+                    automatic checks -> validation run -> agent review -> owner
+                    decision (Promote / Return / Decline with reasons).
+  Tracker           counters (spaces created, promoted, declined, ...) plus the
+                    project table for the domain.
 
 Identity: the signed-in builders token lists their own assets. GitHub uses the
 portal service-principal token (the GITHUB_TOKEN app resource): every domain
 promotes into ONE domain repo (v4c-kailashm/<domain>-assets). Builders are repo
 collaborators, so there is no per-user PAT and no github_users.json mapping.
 
-Layout: ONE folder per project in the domain repo. Catalogs per workspace are
-sandbox_<domain> (this sandbox workspace), staging_<domain> (staging workspace
-7474653842584905) and prod_<domain> (prod workspace 7474655549345102). The
-schema is the project name in every environment.
+Layout: ONE folder per project in the domain repo. Catalogs: sandbox_<domain>
+(this sandbox workspace) and prod_<domain> (prod workspace 7474655549345102).
+The schema is the project name in both. STAGING WAS REMOVED: the pre-merge gate
+is the validation run in a throwaway sandbox schema (smoke/run_sandbox_validation.py).
 
-Checks: citizen-platform @ v2 (staging_/prod_/sandbox_ naming, job and pipeline checks).
+Requests: a small persistent store - the Lakebase Postgres project
+promote-portal-store (table portal.requests; the app connects with its service
+principal's Postgres role). Every request and status change is recorded there
+and feeds the tracker counters; an in-memory fallback keeps the app usable
+when the store is unreachable.
+
+Checks: citizen-platform @ v4.
 '''
 import base64
 import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 from pathlib import Path
 
+import psycopg
 import requests
 import yaml
-from flask import Flask, redirect, render_template_string, request
+from flask import Flask, has_request_context, redirect, render_template_string, request
+from psycopg.types.json import Jsonb
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
 from databricks.sdk.service.workspace import ExportFormat
 
 PLATFORM_ZIP = 'https://github.com/v4c-kailashm/citizen-platform/archive/refs/tags/v4.zip'
 HOST = 'https://dbc-bf541c80-c370.cloud.databricks.com'
-WAREHOUSES = {'staging': '155b39321ad3d9e8', 'prod': '8a837ab4a465d182'}   # one SQL warehouse per workspace
+WAREHOUSES = {'prod': '8a837ab4a465d182'}   # prod SQL warehouse; staging removed - the validation run is the pre-merge gate
 DOMAIN_LEADS = {'vaishnavi.s.borkar@v4c.ai', 'kailash.s.malani@v4c.ai'}
 
 # The three environments. Staging and prod are separate workspaces; CI deploys
@@ -54,7 +71,6 @@ DOMAIN_LEADS = {'vaishnavi.s.borkar@v4c.ai', 'kailash.s.malani@v4c.ai'}
 # Set STAGING_HOST / PROD_HOST in the app env once the workspace hosts are known.
 WORKSPACES = {
     'sandbox': dict(host=HOST, ws_id=None, catalog='sandbox_{domain}'),
-    'staging': dict(host=os.environ.get('STAGING_HOST') or 'https://dbc-1e7c50c9-d097.cloud.databricks.com', ws_id='7474653842584905', catalog='staging_{domain}'),
     'prod': dict(host=os.environ.get('PROD_HOST') or 'https://dbc-a0d6d1a5-df08.cloud.databricks.com', ws_id='7474655549345102', catalog='prod_{domain}'),
 }
 DOMAINS = {
@@ -88,7 +104,7 @@ app = Flask(__name__)
 
 # ------------------------------------------------------------------ identity
 def client():
-    tok = request.headers.get('X-Forwarded-Access-Token')
+    tok = request.headers.get('X-Forwarded-Access-Token') if has_request_context() else None
     if tok:
         host = os.environ.get('DATABRICKS_HOST', HOST)
         host = host if host.startswith('http') else 'https://' + host
@@ -369,12 +385,40 @@ def _download(w, path, source=False):
     raise err
 
 
-def export_asset(w, kind, aid, key):
-    '''Export one asset. Returns (display, src_files, resource_yaml, warnings).'''
+def unqualify_project_tables(body, dom, project):
+    '''A builder reads the project's tables by their sandbox name (sandbox_<domain>.<project>.<table>). That catalog does not
+    exist in staging or prod, so the promoted dashboard reads them unqualified: the bundle's dataset_catalog and
+    dataset_schema point each target at its own staging_/prod_<domain>.<project>. Returns (new body, number of references).'''
+    pat = re.compile(r"`?sandbox_%s`?\s*\.\s*`?%s`?\s*\." % (re.escape(dom), re.escape(project)), re.I)
+    try:
+        d = json.loads(body)
+    except Exception:
+        return body, 0
+    n = 0
+    for ds in d.get('datasets', []):
+        if 'queryLines' in ds:
+            new = []
+            for line in ds['queryLines']:
+                line, k = pat.subn('', line)
+                n += k
+                new.append(line)
+            ds['queryLines'] = new
+        elif isinstance(ds.get('query'), str):
+            ds['query'], k = pat.subn('', ds['query'])
+            n += k
+    return (json.dumps(d, indent=2).encode() if n else body), n
+
+
+def export_asset(w, kind, aid, key, scope=None):
+    '''Export one asset. Returns (display, src_files, resource_yaml, warnings). scope = (domain, project) of the project.'''
     warns = []
     if kind == 'dashboard':
         display = aid.rsplit('/', 1)[-1].replace('.lvdash.json', '')
         body = _download(w, aid, source=True)
+        if scope:
+            body, n = unqualify_project_tables(body, scope[0], scope[1])
+            if n:
+                warns.append('%d reference(s) to sandbox_%s.%s.<table> were made unqualified; each target reads its own staging_/prod_ copy of the project schema' % (n, scope[0], scope[1]))
         res = ('resources:\n  dashboards:\n    %s:\n      display_name: "%s"\n      file_path: ../src/%s/%s.lvdash.json\n'
                '      warehouse_id: ${var.warehouse_id}\n      dataset_catalog: ${var.citizen_catalog}\n'
                '      dataset_schema: ${var.citizen_schema}\n      embed_credentials: false\n') % (key, display, key, key)
@@ -411,12 +455,12 @@ def export_asset(w, kind, aid, key):
             display = aid.rsplit('/', 1)[-1]
             files, libs = {}, []
             for o in w.workspace.list(aid, recursive=True):
-                if o.object_type and o.object_type.value == 'FILE' and o.path.endswith('.py'):
+                if o.object_type and o.object_type.value == 'FILE' and o.path.endswith(('.py', '.sql')):
                     fname = o.path.rsplit('/', 1)[-1]
-                    files['%s/%s' % (key, fname)] = _download(w, o.path, source=True)
-                    libs.append('        - notebook:\n            path: ../src/%s/%s\n' % (key, fname))
+                    files['%s/%s' % (key, fname)] = _download(w, o.path)
+                    libs.append('        - file:\n            path: ../src/%s/%s\n' % (key, fname))
             res = ('resources:\n  pipelines:\n    %s:\n      name: %s\n      catalog: ${var.citizen_catalog}\n      schema: ${var.citizen_schema}\n'
-                   '      libraries:\n%s') % (key, display, ''.join(libs) or '        []\n')
+                   '      serverless: true\n      libraries:\n%s') % (key, display, ''.join(libs) or '        []\n')
             return display, files, res, ['pipeline id unknown (list API hides serverless pipelines); exported from the source folder %s' % aid]
         try:
             p = w.pipelines.get(int(aid))
@@ -439,7 +483,7 @@ def export_asset(w, kind, aid, key):
                 files['%s/%s' % (key, fname)] = body
                 libs.append('        - file:\n            path: ../src/%s/%s\n' % (key, fname))
         res = ('resources:\n  pipelines:\n    %s:\n      name: %s\n      catalog: ${var.citizen_catalog}\n      schema: ${var.citizen_schema}\n'
-               '      libraries:\n%s') % (key, display, ''.join(libs) or '        []\n')
+               '      serverless: true\n      libraries:\n%s') % (key, display, ''.join(libs) or '        []\n')
         if p.spec.catalog or p.spec.schema:
             warns.append('pipeline currently targets %s.%s in the Sandbox; the promoted bundle points it at ${var.citizen_catalog}.${var.citizen_schema}' % (p.spec.catalog, p.spec.schema))
         return display, files, res, warns
@@ -532,9 +576,18 @@ def build_project_bundle(dom, project, chosen, owner, backup, tester=''):
                            % (owner, backup, ('tester: %s\n' % tester) if tester else '', dom, project, dom, name)).encode()}
     assets, res_files, notes = [], [], []
     for kind, aid in chosen:
-        base = slug(aid if kind == 'app' else aid.rsplit('/', 1)[-1].split('.')[0] if kind == 'dashboard' else (aid.rsplit('.', 1)[-1] if kind == 'table' else aid))
+        if kind == 'dashboard':
+            base = slug(aid.rsplit('/', 1)[-1].split('.')[0])
+        elif kind == 'pipeline' and '/' in str(aid):
+            base = slug(str(aid).rstrip('/').rsplit('/', 1)[-1])      # a source folder: use its name, not the whole path
+        elif kind == 'table':
+            base = slug(aid.rsplit('.', 1)[-1])
+        else:
+            base = slug(aid)
         key = {'job': 'job_%s' % base, 'pipeline': 'pipeline_%s' % base, 'table': 'table_%s' % base}.get(kind, base)
-        display, src, res, warns = export_asset(w, kind, aid, key)
+        if key in [k for _kind, _aid, k in assets]:
+            key = '%s_%s' % (key, kind)          # an app and a dashboard of the same name must not share a folder or a key
+        display, src, res, warns = export_asset(w, kind, aid, key, scope=(dom, name))
         notes += ['%s (%s): %s' % (display, kind, x) for x in warns]
         assets.append((kind, aid, key))
         files.update({'src/' + p: b for p, b in src.items()})
@@ -556,32 +609,25 @@ def build_project_bundle(dom, project, chosen, owner, backup, tester=''):
         files['asset.yml'] += b'lakebase_data: start_empty\n'
     # A bundle that contains an app cannot use run_as (the app is owned by whoever deploys it),
     # so CI signs in as the domain service principal instead.
-    stg_ra = '' if has_app else '    run_as:\n      service_principal_name: "%s"\n' % c['stg_sp']
     prod_ra = '' if has_app else '    run_as:\n      service_principal_name: "%s"\n' % c['prod_sp']
     tmpl = ('bundle:\n  name: @NAME@\ninclude:\n  - resources/*.yml\nvariables:\n'
             '  warehouse_id:\n    description: SQL warehouse for this target\n'
             '  citizen_catalog:\n    description: Domain catalog for this target\n'
             '  citizen_schema:\n    description: Schema for this project (the project name)\n@APPDEFS@'
             'targets:\n'
-            '  staging:\n    mode: production\n@STG_RA@'
-            '    workspace:\n@STG_HOST_LINE@      root_path: /Workspace/citizen/@DOM@/staging/${bundle.name}\n@STG_PERMS@'
-            '    variables:\n      warehouse_id: @WH_STG@\n      citizen_catalog: staging_@DOM@\n      citizen_schema: @SCHEMA@\n@APPSTG@'
             '  prod:\n    mode: production\n@PROD_RA@'
             '    workspace:\n@PROD_HOST_LINE@      root_path: /Workspace/citizen/@DOM@/prod/${bundle.name}\n@PROD_PERMS@'
             '    variables:\n      warehouse_id: @WH_PROD@\n      citizen_catalog: prod_@DOM@\n      citizen_schema: @SCHEMA@\n@APPPRD@')
     # Emit workspace.host only when it is actually known. When omitted, the bundle CLI
-    # signs into whatever DATABRICKS_HOST the caller sets - CI sets it per environment
-    # (staging_host / prod_host), the three-workspace layout: staging deploys to the
-    # staging workspace, prod to the prod workspace. A hard-coded placeholder host
-    # (TODO-SET-...) would fail bundle validate.
-    stg_host = WORKSPACES['staging']['host']
+    # signs into whatever DATABRICKS_HOST the caller sets - CI sets it for the prod
+    # deploy. A hard-coded placeholder host (TODO-SET-...) would fail bundle validate.
+    # Prod-only: the pre-merge gate is the validation run in a throwaway sandbox
+    # schema, so the bundle has no staging target to deploy.
     prod_host = WORKSPACES['prod']['host']
-    for a, b in {'@NAME@': name, '@DOM@': dom, '@SCHEMA@': name, '@WH_STG@': WAREHOUSES['staging'], '@WH_PROD@': WAREHOUSES['prod'],
-                 '@STG_RA@': stg_ra, '@PROD_RA@': prod_ra,
-                 '@STG_HOST_LINE@': ('      host: %s\n' % stg_host) if stg_host else '',
+    for a, b in {'@NAME@': name, '@DOM@': dom, '@SCHEMA@': name, '@WH_PROD@': WAREHOUSES['prod'],
+                 '@PROD_RA@': prod_ra,
                  '@PROD_HOST_LINE@': ('      host: %s\n' % prod_host) if prod_host else '',
-                 '@APPDEFS@': adefs, '@APPSTG@': astg, '@APPPRD@': aprd,
-                 '@STG_PERMS@': _target_perms(assets, c['builders']),
+                 '@APPDEFS@': adefs, '@APPPRD@': aprd,
                  '@PROD_PERMS@': _target_perms(assets, c['consumers'])}.items():
         tmpl = tmpl.replace(a, b)
     files['databricks.yml'] = tmpl.encode()
@@ -590,7 +636,7 @@ def build_project_bundle(dom, project, chosen, owner, backup, tester=''):
 
 # ------------------------------------------------------------------ platform rules (pinned tag)
 def load_platform():
-    dest = Path(tempfile.gettempdir()) / 'citizen-platform-v3'
+    dest = Path(tempfile.gettempdir()) / 'citizen-platform-v4'
     if not (dest / 'checks').exists():
         r = requests.get(PLATFORM_ZIP, timeout=60)
         r.raise_for_status()
@@ -627,12 +673,15 @@ def adjudicate(results, dom):
 
 # ------------------------------------------------------------------ GitHub (service principal)
 def _gh_headers():
-    tok = os.environ.get('GITHUB_TOKEN')
+    # strip: a secret stored from a Windows shell can carry a trailing CR/LF, and requests then refuses the header and
+    # prints the whole token in the error
+    tok = (os.environ.get('GITHUB_TOKEN') or '').strip()
     return {'Authorization': 'Bearer ' + tok, 'Accept': 'application/vnd.github+json'} if tok else None
 
 
 def repo_projects(repo):
-    '''Existing project folders at the repo root.'''
+    '''Existing project folders: work-in-progress spaces under dev/<project>/ plus
+    promoted projects at the repo root.'''
     h = _gh_headers()
     if not h:
         return None
@@ -642,7 +691,12 @@ def repo_projects(repo):
     projects = set()
     for item in r.json().get('tree', []):
         if item['type'] in ('blob', 'tree') and '/' in item['path'] and not item['path'].startswith('.'):
-            projects.add(item['path'].split('/', 1)[0])
+            top, rest = item['path'].split('/', 1)
+            if top == 'dev':
+                projects.add(rest.split('/', 1)[0])   # project spaces live in dev/<project>/
+            else:
+                projects.add(top)                     # promoted projects at the repo root
+    projects.discard('dev')
     return sorted(projects)
 
 
@@ -707,22 +761,61 @@ def uc_revoke(w, securable, full_name, principal):
     return False, detail
 
 
-def grant_space(w, dom, c, project):
-    '''Grants for a project space: the builder group may read silver/gold and work inside the project schema
-    (write stays inside it). Idempotent. Returns [(what, status, detail)].'''
+def create_space(w, dom, c, user, project):
+    '''Create the sandbox space for one project: the schema plus its grants. Returns (msgs, warns, errs).'''
     s = slug(project)
     cat = 'sandbox_%s' % dom
-    out = []
-    ok, why = uc_grant(w, 'schema', '%s.%s' % (cat, s), c['builders'], ['USE_SCHEMA', 'SELECT', 'CREATE', 'MODIFY'])
-    out.append(('Schema grants', 'granted' if ok else 'failed',
-                '%s on %s.%s for %s' % ('USE_SCHEMA, SELECT, CREATE, MODIFY', cat, s, c['builders']) if ok else why))
+    msgs, warns, errs = [], [], []
+    try:
+        names = [x.name for x in w.schemas.list(catalog_name=cat)]
+        if s in names:
+            errs.append('schema <code>%s.%s</code> already exists - choose another project name' % (cat, s))
+            return msgs, warns, errs
+    except Exception as e:
+        errs.append('cannot list schemas in <code>%s</code>: %s' % (cat, e))
+        return msgs, warns, errs
+    made, detail = None, ''
+    for wc in (w, WorkspaceClient()):
+        try:
+            wc.schemas.create(catalog_name=cat, name=s,
+                              comment='project space for %s (owner %s)' % (project, user))
+            made = wc
+            break
+        except Exception as e:
+            detail = str(e)
+    if made is None:
+        errs.append('creating schema <code>%s.%s</code> failed (also as the portal service principal): %s' % (cat, s, detail))
+        return msgs, warns, errs
+    msgs.append('schema <code>%s.%s</code> created' % (cat, s))
+    ok, why = uc_grant(made, 'schema', '%s.%s' % (cat, s), c['builders'], ['USE_SCHEMA', 'SELECT'])
+    (msgs if ok else errs).append('read grants on <code>%s.%s</code> for <b>%s</b>: %s'
+                                  % (cat, s, c['builders'], 'USE_SCHEMA, SELECT' if ok else why))
+    ok, why = uc_grant(made, 'schema', '%s.%s' % (cat, s), user, ['USE_SCHEMA', 'SELECT', 'CREATE', 'MODIFY'])
+    (msgs if ok else errs).append('write grants on <code>%s.%s</code> for the owner <b>%s</b>: %s'
+                                  % (cat, s, user, 'USE_SCHEMA, SELECT, CREATE, MODIFY' if ok else why))
     for ref in ('silver', 'gold'):
         if _uc_rest(w, 'GET', '/catalogs/%s' % ref).status_code != 200:
-            out.append(('Read on %s' % ref, 'skipped', 'catalog %s does not exist in this workspace' % ref))
+            warns.append('catalog <code>%s</code> does not exist in this workspace, its read grant was skipped' % ref)
             continue
         ok, why = uc_grant(w, 'catalog', ref, c['builders'], ['USE_CATALOG', 'SELECT'])
-        out.append(('Read on %s' % ref, 'granted' if ok else 'failed', c['builders'] if ok else why))
-    return out
+        (msgs if ok else errs).append('read grant on catalog <code>%s</code> for %s: %s' % (ref, c['builders'], why))
+    return msgs, warns, errs
+
+
+def create_project_folder(w, dom, c, project):
+    '''The shared workspace folder /Projects/<domain>/<project> where the builders save dashboards and pipelines; the
+    portal finds a project's assets there. Idempotent. Returns (message, error).'''
+    s = slug(project)
+    folder = project_folder(dom, s)
+    try:
+        w.workspace.mkdirs(folder)
+        oid = w.workspace.get_status(folder).object_id
+        from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
+        w.permissions.update(request_object_type='directories', request_object_id=str(oid), access_control_list=[
+            AccessControlRequest(group_name=c['builders'], permission_level=PermissionLevel.CAN_EDIT)])
+        return 'workspace folder <code>/Workspace%s</code> ready (%s can edit)' % (folder, c['builders']), None
+    except Exception as e:
+        return None, 'creating the project folder %s failed: %s' % (folder, str(e)[:200])
 
 
 def create_git_folder(repo, project, owner):
@@ -812,6 +905,18 @@ def merge_pr(repo, number):
 
 
 # ------------------------------------------------------------------ project members (membership record)
+def dev_projects(repo):
+    '''Project slugs that have a dev/<project>/ folder in the domain repo (created at space creation).'''
+    h = _gh_headers()
+    if not h:
+        return []
+    r = requests.get('https://api.github.com/repos/%s/git/trees/main?recursive=1' % repo, headers=h, timeout=30)
+    if r.status_code != 200:
+        return []
+    return sorted({item['path'].split('/')[1] for item in r.json().get('tree', [])
+                   if item['type'] in ('blob', 'tree') and item['path'].startswith('dev/') and item['path'].count('/') >= 2})
+
+
 def project_members(repo, project):
     '''The membership record dev/<project>/members.yml: {owner, members, writers}, or None when absent.'''
     h = _gh_headers()
@@ -847,27 +952,240 @@ def write_project_members(repo, project, owner, members, writers):
     return (put.status_code in (200, 201)), 'HTTP %s %s' % (put.status_code, put.text[:200])
 
 
+def my_projects_members(repo, user):
+    '''Emails of everyone in any project this user owns or belongs to (owners included).'''
+    u = (user or '').lower()
+    people = set()
+    for p in dev_projects(repo):
+        m = project_members(repo, p)
+        if not m:
+            continue
+        crew = {m['owner'].lower()} | {x.lower() for x in m['members']}
+        if u in crew:
+            people |= crew
+    return people
+
+
+# ------------------------------------------------------------------ request store (Lakebase Postgres)
+STORE_MEM = {}   # in-memory fallback when the Postgres store is unreachable
+STORE_NOTE = {}  # last store error per domain, shown on the tracker
+STORE_WH = {}    # warehouse id for the smoke-validation env (auto-starts on use)
+
+# The schema is created and owned by the app's own Postgres role. Configurable because a schema created by a person
+# (for example while testing) cannot be used by the app role: set PORTAL_PG_SCHEMA to a fresh name instead of fighting grants.
+PG_SCHEMA = os.environ.get('PORTAL_PG_SCHEMA') or 'portal'
+PG_DDL = ('CREATE TABLE IF NOT EXISTS %s.requests (id TEXT PRIMARY KEY, num BIGSERIAL UNIQUE, '
+          'domain TEXT, project TEXT, kind TEXT, status TEXT, title TEXT, description TEXT, '
+          'criteria JSONB, sensitive TEXT, business_owner TEXT, pr_number TEXT, pr_url TEXT, '
+          'assets JSONB, checks JSONB, validation JSONB, history JSONB, '
+          'created_by TEXT, created_at TEXT, updated_at TEXT)' % PG_SCHEMA)
+PG_COLS = ['id', 'domain', 'project', 'kind', 'status', 'title', 'description', 'criteria',
+           'sensitive', 'business_owner', 'pr_number', 'pr_url', 'assets', 'checks', 'validation',
+           'history', 'created_by', 'created_at', 'updated_at']
+PG_JSON = ('criteria', 'assets', 'checks', 'validation', 'history')
+_pg_client = None
+
+
+def _now():
+    return time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())
+
+
+def _smoke_wh():
+    '''Warehouse id for the smoke-validation env. Any state is fine: a serverless
+    warehouse auto-starts on the first query.'''
+    if not STORE_WH.get('id'):
+        try:
+            for x in WorkspaceClient().warehouses.list():
+                STORE_WH['id'] = x.id
+                break
+        except Exception:
+            pass
+    return STORE_WH.get('id')
+
+
+def _pg():
+    '''Connection to the portal's Lakebase Postgres database (project
+    promote-portal-store, role of the portal service principal). Connection env
+    vars come from app.yaml; the OAuth credential is minted with the portal
+    service principal and lives for an hour.'''
+    global _pg_client
+    if _pg_client is None:
+        _pg_client = WorkspaceClient()
+    tok = _pg_client.postgres.generate_database_credential(
+        endpoint=os.environ.get('LAKEBASE_ENDPOINT', '')).token
+    return psycopg.connect(host=os.environ['PGHOST'], port=int(os.environ.get('PGPORT', '5432')),
+                           dbname=os.environ['PGDATABASE'], user=os.environ['PGUSER'], password=tok,
+                           sslmode='require', autocommit=True, connect_timeout=15)
+
+
+def _pg_rows(dom, sql, args=(), retry=True):
+    '''SELECT helper: returns (rows, err); auto-creates the table on the first miss.'''
+    try:
+        with _pg() as c:
+            cur = c.execute(sql, args)
+            rows = cur.fetchall()
+            cols = [d.name for d in cur.description] if cur.description else []
+        STORE_NOTE.pop(dom, None)
+        return [dict(zip(cols, r)) for r in rows], None
+    except Exception as e:
+        err = str(e)[:300]
+        if retry and 'does not exist' in err and store_ensure(None, dom):
+            return _pg_rows(dom, sql, args, retry=False)
+        STORE_NOTE[dom] = err
+        return None, err
+
+
+def store_ensure(w, dom):
+    '''Create the portal schema and requests table (owned by the app SP).'''
+    try:
+        with _pg() as c:
+            c.execute('CREATE SCHEMA IF NOT EXISTS %s' % PG_SCHEMA)
+            c.execute(PG_DDL)
+        STORE_NOTE.pop(dom, None)
+        return True
+    except Exception as e:
+        STORE_NOTE[dom] = str(e)[:300]
+        return False
+
+
+def store_list(w, dom):
+    rows, _err = _pg_rows(dom, 'SELECT * FROM %s.requests WHERE domain = %%s ORDER BY num DESC LIMIT 500' % PG_SCHEMA, (dom,))
+    if rows is None:
+        return list(STORE_MEM.get(dom, []))
+    return rows
+
+
+def store_get(w, dom, rid):
+    rows, _err = _pg_rows(dom, 'SELECT * FROM %s.requests WHERE domain = %%s AND id = %%s' % PG_SCHEMA, (dom, rid))
+    if rows is None:
+        return next((x for x in STORE_MEM.get(dom, []) if x.get('id') == rid), None)
+    return rows[0] if rows else None
+
+
+def store_add(w, dom, rec):
+    now = _now()
+    rec = dict(rec, domain=dom, created_at=now, updated_at=now)
+    rec.setdefault('id', '%s-%d' % (slug(rec.get('project', 'x')), int(time.time() * 1000)))
+    vals = [Jsonb(rec.get(col)) if (col in PG_JSON and rec.get(col) is not None) else rec.get(col) for col in PG_COLS]
+    sql = 'INSERT INTO %s.requests (%s) VALUES (%s) RETURNING num' % (PG_SCHEMA, ', '.join(PG_COLS), ', '.join(['%s'] * len(PG_COLS)))
+    try:
+        with _pg() as c:
+            rec['num'] = c.execute(sql, vals).fetchone()[0]
+        STORE_NOTE.pop(dom, None)
+    except Exception as e:
+        if 'does not exist' in str(e) and store_ensure(None, dom):
+            try:
+                with _pg() as c:
+                    rec['num'] = c.execute(sql, vals).fetchone()[0]
+                STORE_NOTE.pop(dom, None)
+                return rec['id']
+            except Exception as e2:
+                e = e2
+        STORE_NOTE[dom] = 'store write failed, keeping the request in memory: %s' % str(e)[:300]
+        STORE_MEM.setdefault(dom, []).insert(0, rec)
+        rec['num'] = len(STORE_MEM[dom])
+    return rec['id']
+
+
+def store_update(w, dom, rid, **fields):
+    now = _now()
+    keys = list(fields) + ['updated_at']
+    vals = [now if k == 'updated_at' else
+            (Jsonb(fields[k]) if (k in PG_JSON and fields[k] is not None) else fields[k]) for k in keys]
+    sql = 'UPDATE %s.requests SET %s WHERE domain = %%s AND id = %%s' % (PG_SCHEMA, ', '.join('%s = %%s' % k for k in keys))
+    try:
+        with _pg() as c:
+            c.execute(sql, vals + [dom, rid])
+        STORE_NOTE.pop(dom, None)
+    except Exception as e:
+        if 'does not exist' in str(e) and store_ensure(None, dom):
+            try:
+                with _pg() as c:
+                    c.execute(sql, vals + [dom, rid])
+                return
+            except Exception as e2:
+                e = e2
+        for x in STORE_MEM.get(dom, []):
+            if x.get('id') == rid:
+                x.update(fields)
+                x['updated_at'] = now
+        STORE_NOTE[dom] = 'store update failed: %s' % str(e)[:300]
+
+
+def tracker_counts(reqs):
+    return dict(created=sum(1 for r in reqs if r.get('kind') == 'space'),
+                promoted=sum(1 for r in reqs if r.get('status') == 'Promoted'),
+                declined=sum(1 for r in reqs if r.get('status') == 'Declined'),
+                returned=sum(1 for r in reqs if r.get('status') == 'Returned'),
+                inreview=sum(1 for r in reqs if (r.get('status') or 'In review') == 'In review'))
+
+
 # ------------------------------------------------------------------ pages
-TABS = [('/', 'Projects'), ('/members', 'Members'), ('/promote', 'Promote'), ('/releases', 'Releases and rollback'), ('/status', 'Status')]
-PAGE = '''<!doctype html><html><head><meta charset=utf-8><title>Promote portal v2</title>
-<style>body{font:15px Arial;margin:0;background:#f4f1fd;color:#262b3d}header{background:#10163f;color:#fff;padding:14px 28px;font-size:20px;font-weight:700}
-main{max-width:980px;margin:16px auto 24px;padding:0 20px}.card{background:#fff;border:2px solid #8b5cf6;border-radius:14px;padding:18px 22px;margin-bottom:18px}
-h2{margin:0 0 10px;color:#3e4b6b}table{border-collapse:collapse;width:100%}td,th{padding:8px;border-bottom:1px solid #e3def7;text-align:left}
-.btn{background:#8b5cf6;color:#fff;border:0;border-radius:8px;padding:8px 16px;font-size:14px;cursor:pointer}.pass{color:#1f8c50}.fail{color:#c82832;font-weight:700}.warn{color:#d9822b}
-small{color:#6e768c}input,select{padding:6px;border:1px solid #cfc8ea;border-radius:6px}.tabs{margin:14px auto 0;max-width:980px;padding:0 20px}
-.tabs a{display:inline-block;padding:6px 14px;margin-right:6px;border-radius:14px;background:#fff;color:#3e4b6b;text-decoration:none;border:1px solid #cfc8ea}
-.tabs a.on{background:#8b5cf6;color:#fff;border-color:#8b5cf6}</style></head><body>
-<header>Promote portal <small style="color:#c9ccee;font-weight:400">· v2 · projects</small></header>
-<div class=tabs>{% for u, t in tabs %}<a href="{{ u }}" class="{{ 'on' if u == cur else '' }}">{{ t }}</a>{% endfor %}</div>
+TABS = [('/', 'Home'), ('/spaces', 'My spaces'), ('/members', 'Members'), ('/requests', 'My requests'), ('/tracker', 'Tracker')]
+
+PAGE = '''<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Promotion portal</title>
+<style>
+body{font:15px/1.5 "Segoe UI",Arial,sans-serif;margin:0;background:#fff;color:#232a45}
+a{color:#7c3aed;text-decoration:none}
+header{background:#1e2a52;color:#fff;display:flex;align-items:center;padding:0 28px;height:58px}
+.brand{font-size:19px;font-weight:700;margin-right:48px}
+nav a{color:#c7cde8;font-size:15px;margin-right:34px;padding:19px 2px 16px;border-bottom:3px solid transparent;display:inline-block}
+nav a.on{color:#fff;border-bottom-color:#8b5cf6;font-weight:600}
+.who{margin-left:auto;display:flex;align-items:center;gap:8px;color:#dfe3f5;font-size:14px}
+.avatar{width:28px;height:28px;border-radius:50%;background:#8b5cf6;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:13px}
+main{max-width:1080px;margin:26px auto 40px;padding:0 24px}
+h1{font-size:30px;margin:6px 0;color:#232a45}h2{font-size:19px;margin:0 0 12px;color:#232a45}
+.hero p{color:#5b647d;margin:4px 0 0}
+.hero-btns{float:right;display:flex;gap:14px;margin-top:10px}
+.btn{background:#8b2fd6;color:#fff;border:2px solid #8b2fd6;border-radius:10px;padding:11px 22px;font-size:15px;font-weight:600;cursor:pointer;display:inline-block}
+.btn.ghost{background:#fff;color:#8b2fd6}
+.btn.small{padding:7px 14px;font-size:13px;border-radius:8px}
+.grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:20px;margin-top:26px;clear:both}
+.panel{background:#f6f6fa;border-radius:12px;padding:18px 20px;margin-bottom:18px}
+.rowline{display:flex;align-items:center;justify-content:space-between;background:#fff;border:1px solid #e4e4ef;border-radius:10px;padding:10px 14px;margin:8px 0}
+code,.mono{font-family:Consolas,Menlo,monospace}
+.chip{display:inline-block;padding:4px 12px;border-radius:999px;font-size:12.5px;font-weight:600;white-space:nowrap}
+.chip.ok{background:#d7f5e9;color:#0f8a4d}.chip.warn{background:#fdf0c9;color:#a06a00}.chip.bad{background:#fcdeda;color:#c82832}.chip.mute{background:#e7e7f2;color:#5b647d}
+input[type=text],textarea,select{width:100%;box-sizing:border-box;padding:9px 11px;border:1px solid #c9c9dd;border-radius:8px;font:inherit;color:#232a45;margin:4px 0 12px;background:#fff}
+label{font-size:13px;font-weight:600;color:#3c4560}
+.half{display:flex;gap:16px}.half>div{flex:1}
+.split{display:grid;grid-template-columns:1.4fr 1fr;gap:24px;align-items:start}
+.check{display:flex;align-items:center;gap:8px;margin:8px 0;font-weight:400}
+.check input{width:16px;height:16px;accent-color:#8b2fd6;flex:none}
+ul.steps{list-style:none;padding:0;margin:0}
+ul.steps li{display:flex;gap:12px;margin:14px 0}
+.stepnum{width:30px;height:30px;border-radius:50%;background:#8b2fd6;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-weight:700;flex:none}
+.stepnum.done{background:#0f8a4d}.stepnum.bad{background:#c82832}.stepnum.idle{background:#c9c9dd;color:#3c4560}
+table.data{border-collapse:collapse;width:100%;background:#fff}
+table.data td,table.data th{padding:9px 10px;border-bottom:1px solid #e7e7f2;text-align:left;font-size:14px;vertical-align:top}
+.kpi{background:#fff;border:1px solid #e4e4ef;border-radius:10px;text-align:center;padding:16px 8px;margin:0 6px;flex:1}
+.kpi b{display:block;font-size:30px}
+.pass{color:#0f8a4d}.fail{color:#c82832;font-weight:700}.warn{color:#b06a00}
+</style></head><body>
+<header><span class=brand>Promotion portal</span>
+<nav>{% for u, t in tabs %}<a href="{{ u }}" class="{{ 'on' if u == cur or (u != '/' and cur.startswith(u)) else '' }}">{{ t }}</a>{% endfor %}</nav>
+<span class=who><span class=avatar>{{ initial }}</span>{{ who }}</span></header>
 <main>{{ body|safe }}</main></body></html>'''
 
 
 def page(body, cur='/'):
-    return render_template_string(PAGE, body=body, tabs=TABS, cur=cur)
+    try:
+        name = display_name(client())
+    except Exception:
+        name = ''
+    return render_template_string(PAGE, body=body, tabs=TABS, cur=cur,
+                                  initial=(name or 'U')[0].upper(), who=name or 'Citizen')
+
+
+def chip(status):
+    cls = {'Created': 'ok', 'Active': 'ok', 'Promoted': 'ok', 'Met': 'ok', 'Passed': 'ok',
+           'In review': 'warn', 'Unclear': 'warn', 'Running': 'warn',
+           'Not met': 'bad', 'Returned': 'bad', 'Declined': 'bad', 'Failed': 'bad'}.get(status or '', 'mute')
+    return '<span class="chip %s">%s</span>' % (cls, status or '')
 
 
 def results_table(rows):
-    out = ['<table><tr><th>Check</th><th>Result</th><th>Detail</th></tr>']
+    out = ['<table class=data><tr><th>Check</th><th>Result</th><th>Detail</th></tr>']
     for r in rows:
         cls = 'pass' if r['ok'] else ('fail' if r['level'] == 'error' else 'warn')
         txt = 'PASS' if r['ok'] else ('FAIL' if r['level'] == 'error' else 'WARN')
@@ -877,12 +1195,13 @@ def results_table(rows):
 
 
 def mapping_table(dom, project):
-    rows = []
-    for env in ('sandbox', 'staging', 'prod'):
-        ws = WORKSPACES[env]
-        note = 'this workspace' if env == 'sandbox' else 'workspace %s%s' % (ws['ws_id'], ' · host set' if ws['host'] else ' · host not set yet')
-        rows.append('<tr><td>%s</td><td><code>%s.%s</code></td><td>%s</td></tr>' % (env.upper(), ws['catalog'].format(domain=dom), project, note))
-    return '<table><tr><th>Environment</th><th>Catalog.schema</th><th>Workspace</th></tr>%s</table>' % ''.join(rows)
+    ws = WORKSPACES['prod']
+    note = 'workspace %s%s' % (ws['ws_id'], ' · host set' if ws['host'] else ' · host not set yet')
+    return ('<table class=data><tr><th>Environment</th><th>Catalog.schema</th><th>Workspace</th></tr>'
+            '<tr><td>SANDBOX</td><td><code>%s.%s</code></td><td>this workspace</td></tr>'
+            '<tr><td>PROD</td><td><code>%s.%s</code></td><td>%s</td></tr></table>'
+            % (WORKSPACES['sandbox']['catalog'].format(domain=dom), project,
+               ws['catalog'].format(domain=dom), project, note))
 
 
 def _ctx(w):
@@ -896,77 +1215,162 @@ def no_domain(cur):
 
 @app.route('/health')
 def health():
-    return {'status': 'ok'}
+    return {'status': 'ok',
+            'store': 'ok' if store_ensure(None, 'accounting') else STORE_NOTE.get('accounting')}
 
 
-# ------------------------------------------------------------------ Projects (create, then see what is in each)
-def _projects_card(w, user, dom, c):
-    rows = ''
-    in_repo = repo_projects(c['repo']) or []
-    for p in list_projects(w, dom):
-        kinds = {}
-        for a in project_assets(w, dom, p):
-            kinds[a['kind']] = kinds.get(a['kind'], 0) + 1
-        summary = ', '.join('%d %s' % (n, k) for k, n in sorted(kinds.items())) or 'no assets yet'
-        rows += '<tr><td>%s</td><td>%s</td><td>%s</td><td><a href="/promote?project=%s">Promote</a></td></tr>' % (
-            p, summary, 'in repo' if p in in_repo else 'not promoted yet', p)
-    return ('<div class=card><h2>Projects in %s</h2><table><tr><th>Project</th><th>Assets</th><th>State</th><th></th></tr>%s</table></div>'
-            % (dom, rows or '<tr><td colspan=4>No projects yet. Create the first one above.</td></tr>'))
+# ------------------------------------------------------------------ Home
+def _my_space_list(repo, user):
+    '''Projects in the domain repo whose membership record lists this user (owner or member).'''
+    u = (user or '').lower()
+    out = []
+    for p in dev_projects(repo):
+        m = project_members(repo, p)
+        if m and u in {m['owner'].lower()} | {x.lower() for x in m['members']}:
+            out.append((p, m['owner']))
+    return out
 
 
 @app.route('/')
-def provision():
+def home():
     w = client()
     user, dom, c = _ctx(w)
     if not c:
         return no_domain('/')
-    body = ['<div class=card><h2>Create a project</h2>'
-            '<p><small>A project is your working area: a shared folder for dashboards and pipelines, a schema for the tables '
-            'they write, and a name prefix for apps and jobs. Everything you promote belongs to a project.</small></p>'
-            '<form method=post action=/project><input name=project placeholder=project_name> <button class=btn>Create project</button></form></div>']
-    name = request.args.get('project', '').strip()
-    if name:
-        s = slug(name)
-        body.append('<div class=card><h2>Project: %s</h2><p>Folder <code>%s</code> · apps and jobs named <code>%s-&lt;name&gt;</code></p>%s</div>'
-                    % (s, '/Workspace' + project_folder(dom, s), s, mapping_table(dom, s)))
-    body.append(_projects_card(w, user, dom, c))
-    return page(''.join(body), cur='/')
+    spaces = _my_space_list(c['repo'], user)
+    allreqs = store_list(w, dom)
+    mine = [r for r in allreqs if (r.get('created_by') or '').lower() == user.lower()
+            or (r.get('business_owner') or '').lower() == user.lower()]
+    k = tracker_counts(allreqs)
+    space_rows = ''.join('<div class=rowline><span class=mono>%s</span>%s</div>' % (p, chip('Active')) for p, _o in spaces[:3])
+    more = '<small>+ %d more</small>' % (len(spaces) - 3) if len(spaces) > 3 else ''
+    req_rows = ''.join('<div class=rowline><div><b>%s</b><br><small>%s</small></div>%s</div>'
+                       % (r.get('project', ''), 'Promotion' if r.get('kind') == 'promotion' else 'New space',
+                          chip(r.get('status') or 'In review')) for r in mine[:3])
+    body = ('<div class=hero><div class=hero-btns><a class=btn href=/space/request>Request a space</a>'
+            '<a class="btn ghost" href=/promote>Request promotion</a></div>'
+            '<h1>Build in your space. Promote when it is ready.</h1>'
+            '<p>Request a space, build in it, then request promotion. Every step is tracked.</p></div>'
+            '<div class=grid3>'
+            '<div class=panel><h2>My spaces</h2>%s%s<div style="margin-top:12px"><a href=/spaces>All my spaces</a></div></div>'
+            '<div class=panel><h2>My requests</h2>%s<div style="margin-top:12px"><a href=/requests>Open my requests</a></div></div>'
+            '<div class=panel><h2>Tracker snapshot</h2><div style=display:flex>'
+            '<div class=kpi><b>%d</b><small>Spaces created</small></div>'
+            '<div class=kpi><b style="color:#0f8a4d">%d</b><small>Promoted</small></div>'
+            '<div class=kpi><b style="color:#c82832">%d</b><small>Declined</small></div></div>'
+            '<div style="margin-top:12px"><a href=/tracker>Open the tracker</a></div></div></div>'
+            % (space_rows or '<small>No spaces yet - request one below.</small>', more,
+               req_rows or '<small>No requests yet.</small>', k['created'], k['promoted'], k['declined']))
+    return page(body, cur='/')
 
 
-@app.route('/project', methods=['POST'])
-def project_create():
+# ------------------------------------------------------------------ My spaces
+@app.route('/spaces')
+def spaces_page():
     w = client()
     user, dom, c = _ctx(w)
     if not c:
-        return no_domain('/')
-    name = slug(request.form.get('project') or '')
-    if not name or len(name) > 40:
-        return page('<div class=card><p class=fail>Give the project a short name (letters, numbers, hyphens).</p><a href=/>Back</a></div>', cur='/')
-    done = create_project(w, dom, name, user)
-    done += grant_space(w, dom, c, name)
-    pth, gerr = create_git_folder(c['repo'], name, user)
-    done.append(('Git folder', 'failed' if gerr else ('created' if pth else 'exists'),
-                 gerr or 'dev/%s/ in %s' % (name, c['repo'])))
-    if not gerr and project_members(c['repo'], name) is None:
-        okm, em = write_project_members(c['repo'], name, user, [], [])
-        done.append(('Members record', 'created' if okm else 'failed',
-                     'dev/%s/members.yml (owner %s); add colleagues on the Members tab' % (name, user) if okm else em))
-    rows_ok = ('created', 'exists', 'ready', 'granted', 'skipped')
-    rows = ''.join('<tr><td>%s</td><td class=%s>%s</td><td>%s</td></tr>' % (
-        what, 'pass' if st in rows_ok else 'fail', st, detail) for what, st, detail in done)
-    return page('<div class=card><h2>Project %s</h2><table><tr><th></th><th>State</th><th>Where</th></tr>%s</table>'
-                '<p><small>Save dashboards and pipelines in the folder. Name apps and jobs <code>%s-&lt;name&gt;</code>. '
-                'Then open the Promote tab.</small></p><p><a href="/promote?project=%s">Go to Promote</a> · <a href=/>Projects</a></p></div>'
-                % (name, rows, name, name), cur='/')
+        return no_domain('/spaces')
+    spaces = _my_space_list(c['repo'], user)
+    rows = ''.join('<tr><td class=mono>%s</td><td><small>owner %s</small></td><td>%s</td><td><code>sandbox_%s.%s</code></td>'
+                   '<td><a class="btn ghost small" href="/promote?project=%s">Request promotion</a> '
+                   '<a class="btn ghost small" href="/members?project=%s">Members</a></td></tr>'
+                   % (p, o, chip('Active'), dom, p, p, p) for p, o in spaces)
+    body = ('<h1>My spaces</h1><p>One schema per project in <code>sandbox_%s</code>, one folder per project in <code>%s</code>.</p>'
+            '<div class=panel><table class=data><tr><th>Project</th><th></th><th>Status</th><th>Schema</th><th></th></tr>%s</table></div>'
+            '<p><a class=btn href=/space/request>Request a space</a></p>'
+            % (dom, c['repo'], rows or '<tr><td colspan=5>No spaces yet - request one below.</td></tr>'))
+    return page(body, cur='/spaces')
 
 
-# ------------------------------------------------------------------ Promote (multi-asset)
-def _intake(w, dom):
-    me = display_name(w)
-    owner = request.form.get('owner') or me
-    backup = request.form.get('backup_other', '').strip() or request.form.get('backup', '').strip()
-    tester = request.form.get('tester_other', '').strip() or request.form.get('tester', '').strip()
-    return me, owner, backup, tester
+# ------------------------------------------------------------------ Request a space
+@app.route('/space/request', methods=['GET'])
+def space_request_form():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/space/request')
+    s = slug(request.args.get('project', '')) or 'project_a'
+    body = ('<div class=split><div><h1>Request a space</h1><form method=post>'
+            '<label>Team (AD security group)</label><input type=text name=team value="%s">'
+            '<label>Project name</label><input type=text id=pn name=project placeholder="project_a" required oninput="pv()">'
+            '<label>What will you build?</label><textarea name=description rows=3 placeholder="A monthly view of revenue by customer"></textarea>'
+            '<label>Owner</label><input type=text name=owner value="%s" readonly>'
+            '<p><button class=btn>Create space</button> <small>Ready in minutes. You get an email.</small></p></form></div>'
+            '<div class=panel><h2>What will be created</h2>'
+            '<label>Schema</label><div class=rowline><span class=mono id=ps>sandbox_%s . %s</span></div>'
+            '<label>Git folder</label><div class=rowline><span class=mono id=pg>dev / %s</span></div>'
+            '<label>Access</label><div class=rowline>%s Read-only on standard data</div></div></div>'
+            '<script>function pv(){var v=document.getElementById("pn").value.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"")||"project_a";'
+            'document.getElementById("ps").textContent="sandbox_%s . "+v;document.getElementById("pg").textContent="dev / "+v;}</script>'
+            % (c['builders'], display_name(w), dom, s, s, chip('Active'), dom))
+    return page(body, cur='/spaces')
+
+
+@app.route('/space/request', methods=['POST'])
+def space_request_submit():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/space/request')
+    project = request.form.get('project', '').strip()
+    if not project:
+        return redirect('/space/request')
+    s = slug(project)
+    msgs, warns, errs = create_space(w, dom, c, user, project)
+    pth, gerr = create_git_folder(c['repo'], project, user)
+    if gerr:
+        errs.append(gerr)
+    elif pth:
+        msgs.append('git folder <code>dev/%s/</code> created in %s (placeholder README on main)' % (s, c['repo']))
+    else:
+        msgs.append('git folder <code>dev/%s/</code> already existed in %s' % (s, c['repo']))
+    fmsg, ferr = create_project_folder(w, dom, c, s)
+    (errs if ferr else msgs).append(ferr or fmsg)
+    if not gerr and project_members(c['repo'], s) is not None:
+        msgs.append('membership record <code>dev/%s/members.yml</code> already exists, left as it is' % s)
+    elif not gerr:
+        okm, em = write_project_members(c['repo'], s, user, [], [])
+        if okm:
+            msgs.append('membership record <code>dev/%s/members.yml</code> seeded (owner %s, no members yet)' % (s, user))
+        else:
+            warns.append('seeding the membership record failed: %s' % em)
+    # Record the request even when creation partly failed, so the tracker reflects it.
+    rid = None
+    store_ensure(w, dom)
+    rid = store_add(w, dom, dict(project=s, kind='space',
+                                 status='Created' if not errs else 'Blocked',
+                                 title='New space: %s' % project,
+                                 description=(request.form.get('description') or '').strip(),
+                                 business_owner=user, created_by=user,
+                                 history=[dict(at=_now(), by=user,
+                                               action='Created' if not errs
+                                               else 'Creation hit problems: %s' % '; '.join(errs))]))
+
+    def ul(items):
+        return ''.join('<li>%s</li>' % x for x in items)
+
+    body = ['<h1>Request a space: %s</h1>' % s]
+    if errs:
+        body.append('<div class=panel><p class=fail>%d problem(s):</p><ul>%s</ul></div>' % (len(errs), ul(errs)))
+    if msgs:
+        body.append('<div class=panel><p class=pass>Created:</p><ul>%s</ul></div>' % ul(msgs))
+    if warns:
+        body.append('<div class=panel><p class=warn>Notes:</p><ul>%s</ul></div>' % ul(warns))
+    body.append('<div class=panel><p>The project now maps to:</p>%s</div>' % mapping_table(dom, s))
+    links = '<p><a class="btn ghost" href="/promote?project=%s">Request promotion</a> <a class="btn ghost" href=/spaces>Back to my spaces</a>' % s
+    if rid:
+        links += ' <a class=btn href="/requests/%s">Open the tracked request</a>' % rid
+    body.append(links + '</p>')
+    return page(''.join(body), cur='/spaces')
+
+
+
+# (the old /create_space POST route became POST /space/request above)
+
+
+# ------------------------------------------------------------------ Request promotion (multi-asset)
+DEFAULT_CRITERIA = ['Runs without errors end to end', 'Uses only approved data sources', 'No sensitive data without approval']
 
 
 def _selected_assets():
@@ -978,80 +1382,101 @@ def _selected_assets():
     return chosen
 
 
-def _promote_form(w, user, dom, c, action, project='', err=''):
-    '''Pick a project (created in Provision), see all its assets together, promote them in one pull request.'''
-    projects = list_projects(w, dom)
+def _promotion_form(w, user, dom, c, project='', err=''):
+    slug_p = slug(project)
+    in_ws = list_projects(w, dom)
+    if slug_p and slug_p in in_ws:
+        # a project with a workspace folder: its assets are the ones in the folder (dashboards, pipelines) and the apps
+        # and jobs named <project>-*, whoever created them
+        assets = project_assets(w, dom, slug_p)
+    else:
+        team = my_projects_members(c['repo'], user)   # co-members of every project this user owns or belongs to
+        assets = list_assets(w, user, dom, team)
+    rows = ''.join('<tr><td>%s</td><td>%s</td><td><small>%s</small></td>'
+                   '<td><input type=checkbox name=asset value="%s:%s" style="width:16px;height:16px;accent-color:#8b2fd6"></td></tr>'
+                   % (a['kind'], a['name'], a.get('creator') or user, a['kind'], a['id']) for a in assets)
+    projects = sorted(set(in_ws) | set(repo_projects(c['repo']) or []))
     opts = ''.join('<option%s>%s</option>' % (' selected' if p == project else '', p) for p in projects)
-    card = ['<div class=card><h2>%s</h2>' % action]
+    crit =''.join('<label class=check><input type=checkbox name=crit value="%s" checked> %s</label>' % (x, x) for x in DEFAULT_CRITERIA)
+    out = ['<div class=split><div><h1>Request promotion</h1>']
     if err:
-        card.append('<p class=fail>%s</p>' % err)
-    card.append('<form method=get><p>Project <select name=project><option value="">choose a project</option>%s</select> '
-                '<button class=btn>Show its assets</button> <small>New project? Create it on the Projects tab first.</small></p></form>' % opts)
-    if project:
-        s = slug(project)
-        assets = project_assets(w, dom, s) if s in projects else []
-        in_repo = (repo_projects(c['repo']) or [])
-        note = ('<p class=warn><b>%s</b> is already in %s: this opens an update to it.</p>' % (s, c['repo'])) if s in in_repo else \
-               ('<p class=pass><b>%s</b> is not in %s yet: this is its first promotion.</p>' % (s, c['repo']))
-        cands = group_members(w, c['builders'], user)
-        bopts = '<option value="">Choose a colleague</option>' + ''.join('<option>%s</option>' % x for x in cands)
-        rows = ''.join('<tr><td>%s</td><td>%s</td><td><input type=checkbox name=asset value="%s:%s" checked></td></tr>'
-                       % (a['kind'], a['name'], a['kind'], a['id']) for a in assets)
-        card.append('<form method=post><input type=hidden name=project value="%s">%s' % (s, note))
-        card.append('<p>Owner <input name=owner> Backup <select name=backup>%s</select> or <input name=backup_other placeholder=type_a_name></p>' % bopts)
-        card.append('<p>Tester <select name=tester>%s</select> or <input name=tester_other placeholder=type_a_name> '
-                    '<small>(required for apps, pipelines and jobs; not the owner. Tries it in staging and signs off.)</small></p>' % bopts)
-        card.append('<table><tr><th>Type</th><th>Name</th><th>Promote</th></tr>%s</table>'
-                    % (rows or '<tr><td colspan=3>This project has no promotable assets yet. Save dashboards and pipelines in %s, '
-                               'and name apps and jobs %s-&lt;name&gt;.</td></tr>' % ('/Workspace' + project_folder(dom, s), s)))
-        card.append('<p><button class=btn>Run checks and open the pull request</button></p></form>')
-    loose = unassigned_assets(w, user, dom) if project else []
-    if loose:
-        card.append('<details><summary><small>%d of your assets are in no project and cannot be promoted</small></summary>'
-                    '<table>%s</table><small>Move a dashboard or pipeline into the project folder, or name an app or job '
-                    '&lt;project&gt;-&lt;name&gt;.</small></details>' % (
-                        len(loose), ''.join('<tr><td>%s</td><td>%s</td></tr>' % (a['kind'], a['name']) for a in loose)))
-    card.append('</div>')
-    return ''.join(card)
+        out.append('<p class=fail>%s</p>' % err)
+    out.append(('<form method=post>'
+                '<div class=half><div><label>Project</label>'
+                '<select name=project onchange="if(this.value)location.href=\'/promote?project=\'+this.value">'
+                '<option value="">choose existing</option>%s</select></div>'
+                '<div><label>Pull request (leave empty and the portal opens one)</label>'
+                '<input type=text name=pr_url placeholder="github.com/company/finance/pull/42"></div></div>'
+                '<label>What does it do?</label>'
+                '<textarea name=description rows=2 placeholder="Builds one row per customer per month with revenue and status."></textarea>'
+                '<label>Acceptance criteria</label>%s'
+                '<input type=text name=crit_new placeholder="+ Add your own criterion">'
+                '<div class=half><div><label>Business owner</label><input type=text name=business_owner placeholder=Name></div>'
+                '<div><label>Sensitive data?</label>'
+                '<label class=check><input type=radio name=sensitive value=no checked> No</label>'
+                '<label class=check><input type=radio name=sensitive value=yes> Yes</label></div></div>'
+                '<h2 style="margin-top:18px">Assets to promote</h2>'
+                '<table class=data><tr><th>Type</th><th>Name</th><th>By</th><th>Promote</th></tr>%s</table>'
+                '<p><button class=btn>Submit</button> <small>You can follow every step on the status page.</small></p>'
+                '</form></div>') % (opts, crit, rows))
+    out.append('<div class=panel><h2>What happens next</h2><ul class=steps>'
+               '<li><span class=stepnum>1</span><div><b>Automatic checks</b><br><small>citizen-platform rules run on your bundle.</small></div></li>'
+               '<li><span class=stepnum>2</span><div><b>Validation run in a throwaway schema</b><br><small>the bundle deploys to a temporary sandbox schema and the smoke suite runs against it.</small></div></li>'
+               '<li><span class=stepnum>3</span><div><b>Agent review against your criteria</b><br><small>every check is marked met, not met or unclear.</small></div></li>'
+               '<li><span class=stepnum>4</span><div><b>Owner confirms</b><br><small>a domain lead promotes, returns or declines on the status page.</small></div></li>'
+               '</ul></div></div>')
+    return ''.join(out)
 
 
-def _do_promote(w, user, dom, c, project, chosen, cur):
-    me, owner, backup, tester = _intake(w, dom)
+def _do_promote(w, user, dom, c, project, chosen, form):
     # a member promoting still records the project's original Owner
     memb = project_members(c['repo'], slug(project))
-    owner_note = None
-    if memb and memb['owner']:
-        if (owner or '').lower() != memb['owner'].lower():
-            owner_note = 'Owner stays %s (recorded in dev/%s/members.yml); this change was promoted by %s.' % (memb['owner'], slug(project), user)
-        owner = memb['owner']
-    name, files, notes = build_project_bundle(dom, project, chosen, owner, backup or 'pending', tester)
-    if owner_note:
-        notes.insert(0, owner_note)
+    owner = (memb or {}).get('owner') or user
+    bo = (form.get('business_owner') or '').strip()
+    backup = bo if '@' in bo else 'pending'
+    name, files, notes = build_project_bundle(dom, project, chosen, owner, backup)
     existing = project_files(c['repo'], name)
     if existing:
         kept = {p: b for p, (b, _) in existing.items() if not p.startswith('src/')}
         files = {**kept, **{p: b for p, b in files.items() if p.startswith('src/')}}
     results = adjudicate(run_checks(files, name), dom)
     errs = [r for r in results if not r['ok'] and r['level'] == 'error']
-    head = '<div class=card><h2>Project %s (%s)</h2><small>One folder per project in %s: %s</small>' % (
-        project, name, c['repo'], ', '.join(sorted(k for k in files if k.startswith('resources/'))))
-    if notes:
-        head += '<ul>%s</ul>' % ''.join('<li><small>%s</small></li>' % n for n in notes)
-    head += '</div>'
     if errs:
-        return page(head + '<div class=card><p class=fail>%d blocking finding(s). Fix them in the Sandbox and try again.</p>%s</div>' % (len(errs), results_table(results)), cur=cur)
-    num, url = open_project_pr(c['repo'], name, files,
-                               '%s: %s (%d assets)' % ('Update' if existing else 'Promote', project, len(chosen)),
-                                'Opened by the Promote portal v2 (promoted by %s).\n\nProject: %s, domain %s. Assets: %s. Owner: %s. Backup: %s.\n'
-                                'Layout: catalog staging_%s / prod_%s, schema %s (project name) in staging (ws %s) and prod (ws %s).\n'
-                                'Pre-flight checks passed in the portal.' % (
-                                    user, project, dom, ', '.join('%s %s' % (k, a) for k, a in chosen), owner, backup,
-                                    dom, dom, name, WORKSPACES['staging']['ws_id'], WORKSPACES['prod']['ws_id']),
-                               existing=existing)
-    if url:
-        who = 'As a domain lead you can approve and merge it on the Releases tab' if is_lead(user) else 'The domain leads (%s) approve and merge it on the Releases tab' % ', '.join(sorted(DOMAIN_LEADS))
-        return page(head + '<div class=card><h2>Pull request #%s opened</h2><p><a href=%s>%s</a></p><small>%s. Then CI deploys staging and prod.</small></div>' % (num, url, url, who), cur=cur)
-    return page(head + '<div class=card><h2>Ready, but not sent</h2><p>%s</p></div>' % url, cur=cur)
+        return page('<h1>Request promotion - checks blocked it</h1>'
+                    '<div class=panel><p class=fail>%d blocking finding(s). Fix them in the Sandbox and submit again.</p>%s</div>'
+                    '<p><a href=/promote>Back to the form</a></p>' % (len(errs), results_table(results)), cur='/promote')
+    pr_url = (form.get('pr_url') or '').strip()
+    m = re.search(r'/pull(?:s)?/(\d+)', pr_url)
+    if pr_url and m:
+        num, url = m.group(1), pr_url
+    elif pr_url:
+        num, url = '', pr_url
+    else:
+        num, url = open_project_pr(c['repo'], name, files,
+                                   '%s: %s (%d assets)' % ('Update' if existing else 'Promote', project, len(chosen)),
+                                   'Opened by the Promotion portal (requested by %s).\n\nProject: %s, domain %s. Assets: %s.\n'
+                                   'Acceptance criteria: %s. Sensitive data: %s. Business owner: %s. Owner: %s. Backup: %s.\n'
+                                   'Layout: catalog prod_%s, schema %s (project name) in prod (ws %s); the sandbox schema is sandbox_%s.%s.\n'
+                                   'Pre-flight checks passed in the portal; the validation run is tracked on the request status page.' % (
+                                       user, project, dom, ', '.join('%s %s' % (k, a) for k, a in chosen),
+                                       '; '.join(form.getlist('crit') + ([form.get('crit_new').strip()] if (form.get('crit_new') or '').strip() else [])) or 'none',
+                                       form.get('sensitive', 'no'), bo or 'n/a', owner, backup,
+                                       dom, name, WORKSPACES['prod']['ws_id'], dom, name),
+                                   existing=existing)
+        if not url:
+            return page('<h1>Ready, but not sent</h1><div class=panel><p>%s</p><p><a href=/promote>Back</a></p></div>' % url, cur='/promote')
+    store_ensure(w, dom)
+    rid = store_add(w, dom, dict(project=slug(project), kind='promotion', status='In review',
+                                 title='%s promotion' % project,
+                                 description=(form.get('description') or '').strip(),
+                                 criteria=form.getlist('crit') + ([form.get('crit_new').strip()] if (form.get('crit_new') or '').strip() else []),
+                                 sensitive=form.get('sensitive', 'no'), business_owner=bo,
+                                 pr_number=str(num or ''), pr_url=url or '',
+                                 assets=[list(x) for x in chosen], checks=results,
+                                 validation=dict(status='Not run yet'),
+                                 history=[dict(at=_now(), by=user, action='Submitted')],
+                                 created_by=user))
+    return redirect('/requests/%s' % rid)
 
 
 @app.route('/promote', methods=['GET'])
@@ -1060,7 +1485,7 @@ def promote_tab():
     user, dom, c = _ctx(w)
     if not c:
         return no_domain('/promote')
-    return page(_promote_form(w, user, dom, c, 'Promote a project', request.args.get('project', '')), cur='/promote')
+    return page(_promotion_form(w, user, dom, c, request.args.get('project', '')), cur='/promote')
 
 
 @app.route('/promote', methods=['POST'])
@@ -1069,32 +1494,16 @@ def promote_submit():
     user, dom, c = _ctx(w)
     if not c:
         return no_domain('/promote')
-    project = slug(request.form.get('project') or '')
+    project = (request.form.get('project') or '').strip()
     chosen = _selected_assets()
-    if not project or project not in list_projects(w, dom):
-        return page(_promote_form(w, user, dom, c, 'Promote a project', '', err='Pick a project. Create a new one on the Projects tab.'), cur='/promote')
-    members = {(a['kind'], a['id']) for a in project_assets(w, dom, project)}
-    outside = [x for x in chosen if x not in members]
-    chosen = [x for x in chosen if x in members]
-    if outside or not chosen:
-        err = ('%d selected asset(s) are not in project %s and were ignored.' % (len(outside), project)) if outside else 'Tick at least one asset.'
-        return page(_promote_form(w, user, dom, c, 'Promote a project', project, err=err), cur='/promote')
-    return _do_promote(w, user, dom, c, project, chosen, '/promote')
+    if not project or not chosen:
+        return page(_promotion_form(w, user, dom, c, project, err='Pick a project and at least one asset.'), cur='/promote')
+    return _do_promote(w, user, dom, c, project, chosen, request.form)
 
 
 
-# ------------------------------------------------------------------ Promote a change
-# A change is the same flow: pick the project, its assets are listed together, the portal opens an update PR
-# when the project is already in the repo. The old tab redirects here.
-@app.route('/change', methods=['GET'])
-def change_tab():
-    sel = request.args.get('project', '').strip()
-    return redirect('/promote' + ('?project=' + slug(sel) if sel else ''))
-
-
-@app.route('/change', methods=['POST'])
-def change_submit():
-    return promote_submit()
+# ("Promote a change" is merged into "Request promotion": pick the existing project
+# on /promote and select the updated assets - the portal updates the same folder.)
 
 
 # ------------------------------------------------------------------ Members (project membership)
@@ -1119,7 +1528,7 @@ def members_tab():
         if memb is None:
             memb = dict(owner=user, members=[], writers=[])
             body.append('<div class=card><h2>%s</h2><p class=warn>No membership record in <code>dev/%s/members.yml</code> '
-                        '- the first member you add makes you the recorded owner.</p></div>' % (sel, s))
+                        '- a domain lead can create it by adding the first member (that lead is recorded as the owner).</p></div>' % (sel, s))
         can = (user or '').lower() == (memb['owner'] or '').lower() or is_lead(user)
         body.append('<div class=card><h2>%s</h2><p>Owner: <b>%s</b>%s &middot; Members: %d</p>'
                     '<table><tr><th>Member</th><th>Schema grants</th><th></th></tr>' % (
@@ -1155,7 +1564,9 @@ def members_add():
     s = slug(request.form.get('project', ''))
     member = request.form.get('member', '').strip()
     co = request.form.get('cobuilder') == '1'
-    memb = project_members(c['repo'], s) or dict(owner=user, members=[], writers=[])
+    rec = project_members(c['repo'], s)
+    fresh = rec is None
+    memb = rec or dict(owner=user, members=[], writers=[])
     errs = []
     if not s or not member:
         errs.append('pick a project and a member')
@@ -1165,6 +1576,8 @@ def members_add():
         errs.append('%s is not in the %s builder group' % (member, c['builders']))
     if not errs and not ((user or '').lower() == (memb['owner'] or '').lower() or is_lead(user)):
         errs.append('only the owner or a domain lead manages members')
+    if not errs and fresh and not is_lead(user):
+        errs.append('no membership record for %s yet - a domain lead must create it by adding the first member' % s)
     if errs:
         return page('<div class=card><h2>Add member</h2><p class=fail>%s</p><p><a href=/members?project=%s>Back</a></p></div>'
                     % ('; '.join(errs), s), cur='/members')
@@ -1172,11 +1585,14 @@ def members_add():
     writers = [x for x in memb['writers'] if x.lower() != member.lower()] + ([member] if co else [])
     ok, why = write_project_members(c['repo'], s, memb['owner'], crew, writers)
     privs = ['USE_SCHEMA', 'SELECT'] + (['CREATE', 'MODIFY'] if co else [])
-    gok, gwhy = uc_grant(w, 'schema', 'sandbox_%s.%s' % (dom, s), member, privs)
     state = ('<p class=pass>Membership saved to <code>dev/%s/members.yml</code> (owner %s).</p>' % (s, memb['owner'])
              if ok else '<p class=fail>Could not save the membership record: %s</p>' % why)
-    state += (('<p class=pass>Granted %s on <code>sandbox_%s.%s</code> to %s.</p>' % (', '.join(privs), dom, s, member)) if gok
-              else '<p class=warn>Grant failed - ask a domain lead to apply it: %s</p>' % gwhy)
+    if ok:
+        gok, gwhy = uc_grant(w, 'schema', 'sandbox_%s.%s' % (dom, s), member, privs)
+        state += (('<p class=pass>Granted %s on <code>sandbox_%s.%s</code> to %s.</p>' % (', '.join(privs), dom, s, member)) if gok
+                  else '<p class=warn>Grant failed - ask a domain lead to apply it: %s</p>' % gwhy)
+    else:
+        state += '<p class=warn>The schema grant was NOT applied, because the membership record could not be written.</p>'
     return page('<div class=card><h2>%s: member added</h2>%s<p><a href=/members?project=%s>Back to members</a> &middot; '
                 '<a href=/promote?project=%s>Promote</a></p></div>' % (s, state, s, s), cur='/members')
 
@@ -1189,7 +1605,9 @@ def members_remove():
         return no_domain('/members')
     s = slug(request.form.get('project', ''))
     member = request.form.get('member', '').strip()
-    memb = project_members(c['repo'], s) or dict(owner=user, members=[], writers=[])
+    memb = project_members(c['repo'], s)
+    if memb is None:
+        return page('<div class=card><p class=fail>No membership record in <code>dev/%s/members.yml</code> - nothing to remove.</p></div>' % s, cur='/members')
     if not ((user or '').lower() == (memb['owner'] or '').lower() or is_lead(user)):
         return page('<div class=card><p class=fail>Only the owner or a domain lead manages members.</p></div>', cur='/members')
     crew = [m for m in memb['members'] if m.lower() != member.lower()]
@@ -1204,56 +1622,298 @@ def members_remove():
                 % (s, state, s), cur='/members')
 
 
-# ------------------------------------------------------------------ Releases (lead approval)
-@app.route('/releases')
-def releases():
+# ------------------------------------------------------------------ My requests
+@app.route('/requests')
+def requests_page():
     w = client()
     user, dom, c = _ctx(w)
     if not c:
-        return no_domain('/releases')
-    lead = is_lead(user)
-    prs = list_prs(c['repo']) or []
-    rows = ''
-    for p in prs:
-        checks = ' '.join('<span class=%s>%s: %s</span>' % ('pass' if cc[1] == 'success' else ('warn' if cc[1] in ('in_progress', 'queued', 'pending') else 'fail'), cc[0], cc[1]) for cc in p['checks'])
-        act = ('<form method=post action=/merge><input type=hidden name=n value=%s><button class=btn>Approve and merge</button></form>' % p['number']) if lead else '<small>waiting for a domain lead</small>'
-        rows += '<tr><td>#%s</td><td><a href=%s>%s</a></td><td>%s</td><td>%s</td><td>%s</td></tr>' % (p['number'], p['url'], p['title'], p['user'], checks or '<small>checks pending</small>', act)
-    body = ['<div class=card><h2>Releases</h2><small>Repo: %s · you are %s domain lead</small>' % (c['repo'], 'a' if lead else 'NOT a')]
-    body.append('<table><tr><th>PR</th><th>Title</th><th>By</th><th>Checks</th><th></th></tr>%s</table></div>' % (rows or '<tr><td colspan=5>No open pull requests.</td></tr>'))
-    if lead:
-        body.append('<div class=card><small>Approve and merge uses the portal service-principal token. After the merge, GitHub Actions deploys to staging and prod (prod is gated by the repo prod environment reviewer).</small></div>')
-    return page(''.join(body), cur='/releases')
+        return no_domain('/requests')
+    reqs = store_list(w, dom)
+    mine = [r for r in reqs if (r.get('created_by') or '').lower() == user.lower()
+            or (r.get('business_owner') or '').lower() == user.lower()]
+    show_all = is_lead(user) and request.args.get('all') == '1'
+    src = reqs if show_all else mine
+    rows = ''.join('<tr><td>%s</td><td><a href="/requests/%s">%s</a><br><small>%s</small></td><td>%s</td><td><small>%s</small></td><td><small>%s</small></td></tr>'
+                   % (r.get('num') or '-', r['id'], r.get('project', ''), r.get('title') or '',
+                      chip(r.get('status') or 'In review'), r.get('created_by') or '', r.get('updated_at') or '')
+                   for r in src)
+    toggle = ('<p><small><a href=/requests>show only mine</a></small></p>' if show_all
+              else ('<p><small><a href="/requests?all=1">show all requests in the domain</a></small></p>' if is_lead(user) else ''))
+    body = ('<h1>My requests</h1><p>Every request is tracked end to end: automatic checks, validation run, agent review and the owner decision.</p>'
+            '<div class=panel><table class=data><tr><th>#</th><th>Request</th><th>Status</th><th>By</th><th>Updated</th></tr>%s</table></div>%s'
+            '<p><a class="btn ghost" href=/promote>Request promotion</a> <a class="btn ghost" href=/space/request>Request a space</a></p>'
+            % (rows or '<tr><td colspan=5>No requests yet.</td></tr>', toggle))
+    return page(body, cur='/requests')
 
 
-@app.route('/merge', methods=['POST'])
-def merge():
-    w = client()
-    user, dom, c = _ctx(w)
-    if not c or not is_lead(user):
-        return page('<div class=card><p class=fail>Only domain leads can approve and merge.</p></div>', cur='/releases')
-    ok, msg, mergeable = merge_pr(c['repo'], request.form['n'])
-    state = '<p class=pass>Merged.</p>' if ok else '<p class=fail>Merge failed: %s (mergeable=%s)</p>' % (msg, mergeable)
-    return page('<div class=card><h2>PR #%s</h2>%s<p><a href=/releases>Back to releases</a></p></div>' % (request.form['n'], state), cur='/releases')
+def _jloads(rec, key, default):
+    v = rec.get(key)
+    if isinstance(v, (list, dict)):
+        return v
+    try:
+        v = json.loads(v or '')
+        return v if v is not None else default
+    except Exception:
+        return default
 
 
-# ------------------------------------------------------------------ Status
-@app.route('/status')
-def status():
+@app.route('/requests/<rid>')
+def request_status(rid):
     w = client()
     user, dom, c = _ctx(w)
     if not c:
-        return no_domain('/status')
-    projects = repo_projects(c['repo']) or []
+        return no_domain('/requests')
+    rec = store_get(w, dom, rid)
+    if not rec:
+        return page('<h1>Request not found</h1><div class=panel><p>No request <code>%s</code> in this domain.</p>'
+                    '<p><a href=/requests>Back to my requests</a></p></div>' % rid, cur='/requests')
+    checks = _jloads(rec, 'checks', []) or []
+    validation = _jloads(rec, 'validation', None) or {}
+    criteria = _jloads(rec, 'criteria', []) or []
+    total = len(checks)
+    met = sum(1 for r in checks if r.get('ok'))
+    notmet = sum(1 for r in checks if not r.get('ok') and r.get('level') == 'error')
+    unclear = total - met - notmet
+    status = rec.get('status') or 'In review'
+    vstat = validation.get('status') or 'Not run yet'
+
+    def sn(cls, n, title, sub):
+        return '<li><span class="stepnum %s">%d</span><div><b>%s</b><br><small>%s</small></div></li>' % (cls, n, title, sub)
+
+    steps = (sn('done' if total and met == total else ('bad' if notmet else 'idle'), 1, 'Automatic checks',
+                ('Passed: %d of %d' % (met, total)) if total else 'Pending')
+             + sn('done' if vstat.startswith('Passed') else ('bad' if vstat == 'Failed' else 'idle'), 2, 'Validation run', vstat)
+             + sn('done' if total and not notmet and not unclear else 'idle', 3, 'Agent review',
+                  ('%d met, %d not met, %d unclear' % (met, notmet, unclear)) if total else 'Pending')
+             + sn('done' if status == 'Promoted' else ('bad' if status in ('Returned', 'Declined') else 'idle'),
+                  4, 'Owner decision', 'Waiting' if status == 'In review' else status))
+    kind_lbl = 'Promotion' if rec.get('kind') == 'promotion' else 'Space'
+    left = ['<h1>%s | %s request %s</h1> %s' % (rec.get('project', ''), kind_lbl, rec.get('num') or rec['id'], chip(status))]
+    left.append('<div class=panel style="margin-top:14px"><ul class=steps>%s</ul></div>' % steps)
+    if rec.get('pr_url'):
+        left.append('<p style="margin-top:12px">Pull request: <a href="%s">%s</a></p>' % (rec['pr_url'], rec['pr_url']))
+    if rec.get('description'):
+        left.append('<p><small>What does it do? %s</small></p>' % rec['description'])
+    if criteria:
+        left.append('<p style="margin-top:8px"><label>Acceptance criteria</label></p>'
+                    + ''.join('<div class=rowline><span>%s</span><span class="chip mute">awaiting agent review</span></div>' % x for x in criteria))
+    if rec.get('kind') == 'promotion' and vstat in ('Not run yet', 'Failed'):
+        left.append('<form method=post action="/requests/%s/validate" style="margin-top:12px">'
+                    '<button class="btn ghost small">Run validation now</button> '
+                    '<small>Deploys the bundle to a throwaway schema, runs the full smoke suite, then deletes the schema.</small></form>' % rid)
+    if vstat == 'Running':
+        left.append('<script>setTimeout(function(){location.reload()},10000)</script>')
+    if validation.get('detail'):
+        left.append('<p><small><b>Validation log:</b> <code>%s</code></small></p>' % str(validation.get('detail'))[:600])
+
+    rows = ''.join('<tr><td>%s</td><td>%s</td><td><small>%s</small></td></tr>'
+                   % (r.get('name'), chip('Met' if r.get('ok') else ('Not met' if r.get('level') == 'error' else 'Unclear')),
+                      r.get('detail') or '') for r in checks)
+    risks = ''.join('<p class=fail><small>Risk: %s - %s</small></p>' % (r.get('name'), r.get('detail') or '')
+                    for r in checks if not r.get('ok') and r.get('level') == 'error')
+    agent = '<div class=panel><h2>Agent report</h2>'
+    agent += ('<table class=data><tr><th>Check</th><th>Result</th><th>Found</th></tr>%s</table>' % rows) if rows else '<p><small>No checks recorded yet.</small></p>'
+    agent += risks + '</div>'
+
+    if is_lead(user) and rec.get('kind') == 'promotion' and status == 'In review':
+        decision = ('<div class=panel><h2>Owner decision</h2>'
+                    '<form method=post action="/requests/%s/decision">'
+                    '<label>Reason</label><input type=text name=reason value="Acceptance criteria not met">'
+                    '<button class=btn name=action value=promote style="width:100%%">Promote</button>'
+                    '<button class="btn ghost" name=action value=return style="width:100%%;margin-top:8px">Return with reasons</button>'
+                    '<button class="btn ghost" name=action value=decline style="width:100%%;margin-top:8px;color:#c82832;border-color:#c82832">Decline with reasons</button>'
+                    '<p style="margin-top:10px"><small>The agent advises. You decide.</small></p></form></div>') % rid
+    else:
+        decision = '<div class=panel><h2>Owner decision</h2><p>%s</p>' % chip(status)
+        hist = _jloads(rec, 'history', []) or []
+        for h in hist[-5:]:
+            decision += '<p><small>%s - %s by %s%s</small></p>' % (h.get('at'), h.get('action'), h.get('by'), (': ' + h['reason']) if h.get('reason') else '')
+        decision += '</div>'
+    body = ''.join(left) + '<div class="split" style="margin-top:20px">' + agent + decision + '</div>'
+    return page(body, cur='/requests')
+
+
+def close_pr(repo, number):
+    h = _gh_headers()
+    if not h:
+        return False, 'no GITHUB_TOKEN on the portal app'
+    r = requests.patch('https://api.github.com/repos/%s/pulls/%s' % (repo, number), headers=h,
+                       json={'state': 'closed'}, timeout=30)
+    return (r.status_code == 200), 'HTTP %s %s' % (r.status_code, r.text[:200])
+
+
+@app.route('/requests/<rid>/decision', methods=['POST'])
+def request_decision(rid):
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/requests')
+    rec = store_get(w, dom, rid)
+    if not rec:
+        return page('<div class=panel>Request not found.</div>', cur='/requests')
+    action = request.form.get('action', '')
+    reason = (request.form.get('reason') or '').strip()
+    status = rec.get('status') or 'In review'
+    note = ''
+    if action not in ('promote', 'return', 'decline'):
+        return redirect('/requests/%s' % rid)
+    if not is_lead(user):
+        return page('<div class=panel><p class=fail>Only domain leads can decide a request (promote, return or decline).</p><p><a href="/requests/%s">Back</a></p></div>' % rid, cur='/requests')
+    if action == 'promote':
+        ok, msg, mergeable = merge_pr(c['repo'], rec.get('pr_number') or '')
+        if ok:
+            status = 'Promoted'
+        else:
+            note = 'merge failed: %s (mergeable=%s)' % (msg, mergeable)
+    elif action in ('return', 'decline'):
+        if rec.get('pr_number'):
+            ok, msg = close_pr(c['repo'], rec['pr_number'])
+            if not ok:
+                note = 'closing the pull request failed: %s' % msg
+        status = 'Returned' if action == 'return' else 'Declined'
+    hist = (_jloads(rec, 'history', []) or []) + [dict(at=_now(), by=user, action=status, reason=reason, note=note)]
+    store_update(w, dom, rid, status=status, history=hist)
+    return redirect('/requests/%s' % rid)
+
+
+# ------------------------------------------------------------------ validation run (throwaway schema)
+def _fetch_smoke_scripts(dest):
+    '''Pull the smoke gate scripts from citizen-platform main (the portal pins checks to tag v4,
+    but the validation gate lives on main).'''
+    h = _gh_headers()
+    if not h:
+        return None, 'no GITHUB_TOKEN on the portal app, so the smoke scripts cannot be fetched'
+    for name in ('run_smoke.py', 'run_sandbox_validation.py'):
+        r = requests.get('https://api.github.com/repos/v4c-kailashm/citizen-platform/contents/smoke/%s' % name,
+                         headers=h, params={'ref': 'main'}, timeout=30)
+        if r.status_code != 200:
+            return None, 'cannot fetch smoke/%s: HTTP %s' % (name, r.status_code)
+        (dest / name).write_bytes(base64.b64decode(r.json()['content']))
+    return dest / 'run_sandbox_validation.py', None
+
+
+def _validation_from_ci(repo, pr_number):
+    '''Status of the CI validation run on the request's pull request: (status, detail).
+    The v4 workflow job "validate" deploys the bundle to a throwaway sandbox schema and smoke-tests it.'''
+    h = _gh_headers()
+    if not h or not pr_number:
+        return 'Not started', 'no GITHUB_TOKEN on the portal or no pull request on this request'
+    api = 'https://api.github.com/repos/%s' % repo
+    pr = requests.get('%s/pulls/%s' % (api, pr_number), headers=h, timeout=30)
+    if pr.status_code != 200:
+        return 'Not started', 'cannot read pull request %s: HTTP %s' % (pr_number, pr.status_code)
+    sha = pr.json()['head']['sha']
+    runs = requests.get('%s/commits/%s/check-runs' % (api, sha), headers=h, timeout=30).json().get('check_runs', [])
+    val = next((r for r in runs if 'validate' in (r.get('name') or '').lower()), None)
+    if not val:
+        return 'Waiting', 'CI has not started the validation job for this pull request yet'
+    if val.get('status') != 'completed':
+        return 'Running', val.get('html_url') or ''
+    ok = val.get('conclusion') == 'success'
+    secs = 0
+    try:
+        t = '%Y-%m-%dT%H:%M:%SZ'
+        secs = int((time.mktime(time.strptime(val['completed_at'], t)) - time.mktime(time.strptime(val['started_at'], t))))
+    except Exception:
+        pass
+    label = ('Passed in %d min %02d s' % (secs // 60, secs % 60)) if ok else 'Failed'
+    return label, val.get('html_url') or ''
+
+
+def _validation_worker(dom, repo, rid, project, chosen, owner, backup):
+    wc = WorkspaceClient()   # the portal service principal does the heavy lifting
+    t0 = time.time()
+
+    def fail(msg):
+        store_update(wc, dom, rid, validation=dict(status='Failed', detail=str(msg)[:800], seconds=round(time.time() - t0)))
+
+    try:
+        if not shutil.which('databricks'):
+            # The app container has no Databricks CLI, so the validation run cannot start here. The same gate runs in CI
+            # on the pull request (job "validate" of the v4 workflow): report that result.
+            rec = store_get(wc, dom, rid) or {}
+            status, detail = _validation_from_ci(repo, rec.get('pr_number'))
+            store_update(wc, dom, rid, validation=dict(status=status, detail=detail, seconds=round(time.time() - t0)))
+            return
+        store_update(wc, dom, rid, validation=dict(status='Running'))
+        name, files, notes = build_project_bundle(dom, project, [tuple(x) for x in chosen], owner, backup or 'pending')
+        tmp = Path(tempfile.mkdtemp()) / name
+        for p, b in files.items():
+            f = tmp / p
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b)
+        script, err = _fetch_smoke_scripts(tmp.parent)
+        if err:
+            fail(err)
+            return
+        env = dict(os.environ, SMOKE_CHECK_DETERMINISM='1')
+        if _smoke_wh():
+            env['SMOKE_WAREHOUSE_ID'] = STORE_WH['id']
+        rc = subprocess.run([sys.executable, str(script), str(tmp)], env=env, capture_output=True, text=True, timeout=3600)
+        secs = round(time.time() - t0)
+        if rc.returncode == 0:
+            store_update(wc, dom, rid, validation=dict(status='Passed in %d min %02d s' % (secs // 60, secs % 60), seconds=secs))
+        else:
+            tail = ((rc.stdout or '') + (rc.stderr or ''))[-800:]
+            store_update(wc, dom, rid, validation=dict(status='Failed', detail=tail, seconds=secs))
+    except Exception as e:
+        fail(e)
+
+
+@app.route('/requests/<rid>/validate', methods=['POST'])
+def request_validate(rid):
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/requests')
+    rec = store_get(w, dom, rid)
+    if not rec or rec.get('kind') != 'promotion':
+        return redirect('/requests')
+    bo = rec.get('business_owner') or ''
+    backup = bo if '@' in bo else 'pending'
+    hist = (_jloads(rec, 'history', []) or []) + [dict(at=_now(), by=user, action='Validation started')]
+    store_update(w, dom, rid, validation=dict(status='Running'), history=hist)
+    threading.Thread(target=_validation_worker,
+                     args=(dom, c['repo'], rid, rec.get('project', ''), _jloads(rec, 'assets', []) or [],
+                           rec.get('created_by') or user, backup), daemon=True).start()
+    return redirect('/requests/%s' % rid)
+
+
+# ------------------------------------------------------------------ Tracker
+@app.route('/tracker')
+def tracker_page():
+    w = client()
+    user, dom, c = _ctx(w)
+    if not c:
+        return no_domain('/tracker')
+    reqs = store_list(w, dom)
+    k = tracker_counts(reqs)
+    rows = ''.join('<tr><td>%s</td><td><a href="/requests/%s">%s</a></td><td>%s</td><td>%s</td><td><small>%s</small></td><td><small>%s</small></td></tr>'
+                   % (r.get('num') or '-', r['id'], r.get('project', ''), r.get('title') or '',
+                      chip(r.get('status') or 'In review'), r.get('created_by') or '', r.get('updated_at') or '')
+                   for r in reqs)
     open_heads = {p['head'].rsplit('/', 1)[-1]: p for p in (list_prs(c['repo']) or [])}
-    rows = ''
-    for p in projects:
+    prows = ''
+    for p in (repo_projects(c['repo']) or []):
         pr = open_heads.get(p)
-        st = '<a href=%s>PR #%s (in review)</a>' % (pr['url'], pr['number']) if pr else 'merged / deployed'
-        rows += '<tr><td>%s</td><td>%s</td><td><code>%s.%s</code> → <code>staging_%s.%s</code> → <code>prod_%s.%s</code></td></tr>' % (
-            p, st, WORKSPACES['sandbox']['catalog'].format(domain=dom), p, dom, p, dom, p)
-    return page('<div class=card><h2>Status</h2><small>Every project promotes the same layout: one catalog per workspace, schema = project name.</small>'
-                '<table><tr><th>Project</th><th>Where it stands</th><th>Catalog.schema path</th></tr>%s</table></div>'
-                % (rows or '<tr><td colspan=3>No projects in the repo yet.</td></tr>'), cur='/status')
+        st = '<a href="%s">PR #%s (in review)</a>' % (pr['url'], pr['number']) if pr else 'merged / deployed'
+        prows += '<tr><td class=mono>%s</td><td>%s</td><td><code>%s.%s</code> → <code>prod_%s.%s</code></td></tr>' % (
+            p, st, WORKSPACES['sandbox']['catalog'].format(domain=dom), p, dom, p)
+    note = ('<p class=warn><small>Store note: %s</small></p>' % STORE_NOTE[dom]) if dom in STORE_NOTE else ''
+    body = ('<h1>Tracker</h1><p>Every space and promotion request in <code>%s</code>, with the outcomes.</p>%s'
+            '<div class=panel style=display:flex>'
+            '<div class=kpi><b>%d</b><small>Spaces created</small></div>'
+            '<div class=kpi><b style="color:#0f8a4d">%d</b><small>Promoted</small></div>'
+            '<div class=kpi><b style="color:#b06a00">%d</b><small>Returned</small></div>'
+            '<div class=kpi><b style="color:#c82832">%d</b><small>Declined</small></div>'
+            '<div class=kpi><b style="color:#8b2fd6">%d</b><small>In review</small></div></div>'
+            '<div class=panel style="margin-top:20px"><h2>Requests</h2><table class=data><tr><th>#</th><th>Project</th><th>Title</th><th>Status</th><th>By</th><th>Updated</th></tr>%s</table></div>'
+            '<div class=panel><h2>Projects in the repo</h2><table class=data><tr><th>Project</th><th>Where it stands</th><th>Catalog.schema path</th></tr>%s</table></div>'
+            % (c['repo'], note, k['created'], k['promoted'], k['returned'], k['declined'], k['inreview'],
+               rows or '<tr><td colspan=6>Nothing tracked yet.</td></tr>',
+               prows or '<tr><td colspan=3>No projects in the repo yet.</td></tr>'))
+    return page(body, cur='/tracker')
 
 
 if __name__ == '__main__':

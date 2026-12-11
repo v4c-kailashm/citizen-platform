@@ -21,7 +21,7 @@ APP_RES = ("resources:\n  apps:\n    fieldops-orders:\n      name: ${var.app_fie
 
 class AppBundle(unittest.TestCase):
     def build(self):
-        def fake_export(w, kind, aid, key):
+        def fake_export(w, kind, aid, key, scope=None):
             return "fieldops-orders", {"%s/app.py" % key: b"print('hi')\n", "%s/app.yaml" % key: b"command: []\n",
                                        "%s/requirements.txt" % key: b"flask==3.0.3\n"}, APP_RES, []
         portal.export_asset, portal.client = fake_export, lambda: None
@@ -30,11 +30,11 @@ class AppBundle(unittest.TestCase):
     def test_bundle_shape(self):
         name, files, _ = self.build()
         b = yaml.safe_load(files["databricks.yml"])
-        for t in ("staging", "prod"):
-            self.assertNotIn("run_as", b["targets"][t])
-            self.assertEqual(b["targets"][t]["mode"], "production")
+        self.assertNotIn("staging", b["targets"])      # v4: no permanent staging, the validation run is the pre-merge step
+        self.assertNotIn("run_as", b["targets"]["prod"])
+        self.assertEqual(b["targets"]["prod"]["mode"], "production")
         self.assertEqual(b["targets"]["prod"]["variables"]["lakebase_branch"], "projects/fieldops-orders-prod/branches/production")
-        self.assertEqual(b["targets"]["staging"]["variables"]["app_fieldops-orders"], "fieldops-orders-stg")
+        self.assertEqual(b["targets"]["prod"]["variables"]["app_fieldops-orders"], "fieldops-orders-prod")
         self.assertIn("lakebase_data: start_empty", files["asset.yml"].decode())
 
     def test_checks_pass(self):

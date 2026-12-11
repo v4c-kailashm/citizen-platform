@@ -4,7 +4,19 @@ env:
     valueFrom: warehouse
   - name: GITHUB_TOKEN
     valueFrom: github-token
-  - name: STAGING_HOST
-    value: "https://dbc-1e7c50c9-d097.cloud.databricks.com"   # staging workspace 7474653842584905
+  - name: LAKEBASE_ENDPOINT
+    value: "projects/promote-portal-store/branches/production/endpoints/primary"
+  - name: PGHOST
+    value: "ep-silent-cell-d8ybt9hi.database.us-east-2.cloud.databricks.com"
+  - name: PGPORT
+    value: "5432"
+  - name: PGDATABASE
+    value: "databricks_postgres"
+  - name: PGUSER
+    value: "bb68c81a-66be-4225-82ba-e27fc4f33e9e"   # the app SP's Postgres role (created in the project)
+  - name: PGSSLMODE
+    value: "require"
+  - name: PORTAL_PG_SCHEMA
+    value: "portal_app"   # owned by the app role; the old "portal" schema was created by a person and is not usable by it
   - name: PROD_HOST
     value: "https://dbc-a0d6d1a5-df08.cloud.databricks.com"   # prod workspace 7474655549345102

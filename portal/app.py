@@ -971,7 +971,9 @@ STORE_MEM = {}   # in-memory fallback when the Postgres store is unreachable
 STORE_NOTE = {}  # last store error per domain, shown on the tracker
 STORE_WH = {}    # warehouse id for the smoke-validation env (auto-starts on use)
 
-PG_SCHEMA = 'portal'
+# The schema is created and owned by the app's own Postgres role. Configurable because a schema created by a person
+# (for example while testing) cannot be used by the app role: set PORTAL_PG_SCHEMA to a fresh name instead of fighting grants.
+PG_SCHEMA = os.environ.get('PORTAL_PG_SCHEMA') or 'portal'
 PG_DDL = ('CREATE TABLE IF NOT EXISTS %s.requests (id TEXT PRIMARY KEY, num BIGSERIAL UNIQUE, '
           'domain TEXT, project TEXT, kind TEXT, status TEXT, title TEXT, description TEXT, '
           'criteria JSONB, sensitive TEXT, business_owner TEXT, pr_number TEXT, pr_url TEXT, '

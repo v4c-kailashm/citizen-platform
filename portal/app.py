@@ -999,10 +999,10 @@ PG_DDL = ('CREATE TABLE IF NOT EXISTS %s.requests (id TEXT PRIMARY KEY, num BIGS
           'domain TEXT, project TEXT, kind TEXT, status TEXT, title TEXT, description TEXT, '
           'criteria JSONB, sensitive TEXT, business_owner TEXT, pr_number TEXT, pr_url TEXT, '
           'assets JSONB, checks JSONB, validation JSONB, history JSONB, '
-          'created_by TEXT, created_at TEXT, updated_at TEXT)' % PG_SCHEMA)
+          'backup TEXT, created_by TEXT, created_at TEXT, updated_at TEXT)' % PG_SCHEMA)
 PG_COLS = ['id', 'domain', 'project', 'kind', 'status', 'title', 'description', 'criteria',
            'sensitive', 'business_owner', 'pr_number', 'pr_url', 'assets', 'checks', 'validation',
-           'history', 'created_by', 'created_at', 'updated_at']
+           'history', 'backup', 'created_by', 'created_at', 'updated_at']
 PG_JSON = ('criteria', 'assets', 'checks', 'validation', 'history')
 _pg_client = None
 
@@ -1062,6 +1062,7 @@ def store_ensure(w, dom):
         with _pg() as c:
             c.execute('CREATE SCHEMA IF NOT EXISTS %s' % PG_SCHEMA)
             c.execute(PG_DDL)
+            c.execute('ALTER TABLE %s.requests ADD COLUMN IF NOT EXISTS backup TEXT' % PG_SCHEMA)   # tables made before the column existed
         STORE_NOTE.pop(dom, None)
         return True
     except Exception as e:
@@ -1473,7 +1474,9 @@ def _promotion_form(w, user, dom, c, project='', err=''):
                 '<textarea name=description rows=2 placeholder="Builds one row per customer per month with revenue and status."></textarea>'
                 '<label>Acceptance criteria</label>%s'
                 '<input type=text name=crit_new placeholder="+ Add your own criterion">'
-                '<div class=half><div><label>Business owner</label><input type=text name=business_owner placeholder=Name></div>'
+                '<div class=half><div><label>Business owner (confirms the promotion)</label><input type=text name=business_owner placeholder=Name></div>'
+                '<div><label>Backup contact (supports it when you are away)</label><input type=email name=backup placeholder=colleague@company.com required></div></div>'
+                '<div class=half>'
                 '<div><label>Sensitive data?</label>'
                 '<label class=check><input type=radio name=sensitive value=no checked> No</label>'
                 '<label class=check><input type=radio name=sensitive value=yes> Yes</label></div></div>'
@@ -1495,7 +1498,10 @@ def _do_promote(w, user, dom, c, project, chosen, form):
     memb = project_members(c['repo'], slug(project))
     owner = (memb or {}).get('owner') or user
     bo = (form.get('business_owner') or '').strip()
-    backup = bo if '@' in bo else 'pending'
+    backup = (form.get('backup') or '').strip()
+    person = lambda x: (x or '').strip().lower().split('@')[0]
+    if '@' not in backup or person(backup) == person(owner):
+        return page(_promotion_form(w, user, dom, c, project, err='Name a backup contact: a colleague (email address) other than the owner, who supports the asset when the owner is away.'), cur='/promote')
     name, files, notes = build_project_bundle(dom, project, chosen, owner, backup)
     existing = project_files(c['repo'], name)
     if existing:
@@ -1505,7 +1511,7 @@ def _do_promote(w, user, dom, c, project, chosen, form):
     errs = [r for r in results if not r['ok'] and r['level'] == 'error']
     if errs:
         return page('<h1>Request promotion - checks blocked it</h1>'
-                    '<div class=panel><p class=fail>%d blocking finding(s). Fix them in the Sandbox and submit again.</p>%s</div>'
+                    '<div class=panel><p class=fail>%d blocking finding(s). Fix the findings below (each one says how) and submit again.</p>%s</div>'
                     '<p><a href=/promote>Back to the form</a></p>' % (len(errs), results_table(results)), cur='/promote')
     pr_url = (form.get('pr_url') or '').strip()
     m = re.search(r'/pull(?:s)?/(\d+)', pr_url)
@@ -1532,7 +1538,7 @@ def _do_promote(w, user, dom, c, project, chosen, form):
                                  title='%s promotion' % project,
                                  description=(form.get('description') or '').strip(),
                                  criteria=form.getlist('crit') + ([form.get('crit_new').strip()] if (form.get('crit_new') or '').strip() else []),
-                                 sensitive=form.get('sensitive', 'no'), business_owner=bo,
+                                 sensitive=form.get('sensitive', 'no'), business_owner=bo, backup=backup,
                                  pr_number=str(num or ''), pr_url=url or '',
                                  assets=[list(x) for x in chosen], checks=results,
                                  validation=dict(status='Not run yet'),
@@ -1937,8 +1943,7 @@ def request_validate(rid):
     rec = store_get(w, dom, rid)
     if not rec or rec.get('kind') != 'promotion':
         return redirect('/requests')
-    bo = rec.get('business_owner') or ''
-    backup = bo if '@' in bo else 'pending'
+    backup = rec.get('backup') or 'pending'
     hist = (_jloads(rec, 'history', []) or []) + [dict(at=_now(), by=user, action='Validation started')]
     store_update(w, dom, rid, validation=dict(status='Running'), history=hist)
     threading.Thread(target=_validation_worker,

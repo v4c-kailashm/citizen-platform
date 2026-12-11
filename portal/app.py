@@ -784,7 +784,9 @@ def create_space(w, dom, c, user, project):
         errs.append('cannot list schemas in <code>%s</code>: %s' % (cat, e))
         return msgs, warns, errs
     made, detail = None, ''
-    for wc in (w, WorkspaceClient()):
+    # The portal service principal creates the schema first: the creator owns it and can therefore grant on it, so the
+    # portal needs only USE CATALOG + CREATE SCHEMA on sandbox_<domain>, never MANAGE. The signed-in builder is the fallback.
+    for wc in (WorkspaceClient(), w):
         try:
             wc.schemas.create(catalog_name=cat, name=s,
                               comment='project space for %s (owner %s)' % (project, user))
@@ -793,7 +795,7 @@ def create_space(w, dom, c, user, project):
         except Exception as e:
             detail = str(e)
     if made is None:
-        errs.append('creating schema <code>%s.%s</code> failed (also as the portal service principal): %s' % (cat, s, detail))
+        errs.append('creating schema <code>%s.%s</code> failed (as the portal service principal and as you): %s' % (cat, s, detail))
         return msgs, warns, errs
     msgs.append('schema <code>%s.%s</code> created' % (cat, s))
     ok, why = uc_grant(made, 'schema', '%s.%s' % (cat, s), c['builders'], ['USE_SCHEMA', 'SELECT'])

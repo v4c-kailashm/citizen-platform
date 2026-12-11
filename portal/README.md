@@ -95,7 +95,7 @@ the status page reads its result from GitHub. Checks come from citizen-platform 
 | App resource `warehouse` (SQL warehouse, CAN_USE) | app resources | `DATABRICKS_WAREHOUSE_ID` |
 | App resource `github-token` (secret scope `promote-portal`, key `github-token`, READ) | app resources | `GITHUB_TOKEN`, opens and merges pull requests, creates Git folders |
 | User API scopes `sql`, `workspace.workspace`, `catalog.*`, `apps` | app | act as the signed-in builder |
-| Lakebase project `promote-portal-store`, endpoint enabled | Lakebase | request store (`portal.requests`); the app service principal has a Postgres role there |
+| App resource `postgres` (project `promote-portal-store`, CAN_CONNECT_AND_CREATE) and the endpoint enabled | app resources, Lakebase | request store (`portal.requests`); the app service principal has a Postgres role there |
 | Service principal rights | workspace | CAN_MANAGE on the store project, `USE`/`CREATE SCHEMA` on `sandbox_<domain>`, read on `gold` |
 
 `/health` reports `store: ok` when the Lakebase store is reachable. An update of the app replaces the whole spec, so

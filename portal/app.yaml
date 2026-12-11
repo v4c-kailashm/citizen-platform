@@ -16,5 +16,7 @@ env:
     value: "bb68c81a-66be-4225-82ba-e27fc4f33e9e"   # the app SP's Postgres role (created in the project)
   - name: PGSSLMODE
     value: "require"
+  - name: PORTAL_PG_SCHEMA
+    value: "portal_app"   # owned by the app role; the old "portal" schema was created by a person and is not usable by it
   - name: PROD_HOST
     value: "https://dbc-a0d6d1a5-df08.cloud.databricks.com"   # prod workspace 7474655549345102

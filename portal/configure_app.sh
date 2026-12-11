@@ -13,7 +13,10 @@ cat > /tmp/portal_app_update.json <<JSON
     "user_api_scopes": ["apps", "sql", "workspace.workspace", "catalog.catalogs", "catalog.schemas", "catalog.tables"],
     "resources": [
       {"name": "warehouse", "sql_warehouse": {"id": "${WAREHOUSE}", "permission": "CAN_USE"}},
-      {"name": "github-token", "secret": {"scope": "promote-portal", "key": "github-token", "permission": "READ"}}
+      {"name": "github-token", "secret": {"scope": "promote-portal", "key": "github-token", "permission": "READ"}},
+      {"name": "postgres", "postgres": {"branch": "projects/promote-portal-store/branches/production",
+        "database": "projects/promote-portal-store/branches/production/databases/databricks-postgres",
+        "permission": "CAN_CONNECT_AND_CREATE"}}
     ]
   }
 }

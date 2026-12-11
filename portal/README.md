@@ -100,3 +100,18 @@ the status page reads its result from GitHub. Checks come from citizen-platform 
 
 `/health` reports `store: ok` when the Lakebase store is reachable. An update of the app replaces the whole spec, so
 always send resources and scopes together (see `portal/configure_app.sh`).
+
+## One-time grants (administrator, per domain)
+
+The portal creates schemas and sets their grants as the signed-in builder, falling back to the portal's service
+principal. Run once per domain (replace `accounting`; the portal service principal is the app's `service_principal_client_id`):
+
+```sql
+-- the portal may manage grants inside the domain's sandbox catalog
+GRANT USE CATALOG, MANAGE ON CATALOG sandbox_accounting TO `<portal service principal client id>`;
+-- the builders read the domain's standard data (standing grant, not per project)
+GRANT USE CATALOG ON CATALOG gold TO `sbx-accounting`;
+GRANT USE SCHEMA, SELECT ON SCHEMA gold.accounting TO `sbx-accounting`;
+```
+
+Without the first grant a space request creates the schema, folder and Git folder but reports the grants as failed.

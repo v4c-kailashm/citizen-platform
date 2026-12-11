@@ -5,7 +5,7 @@
 #
 # What runs, and when (docs/WORKFLOWS.md has the full picture):
 #
-#   pull request   checks -> validate     checks run for the asset folders the PR touches; validate deploys each of them
+#   pull request        checks run for the asset folders the PR touches; validate deploys each of them
 #                                         into a throwaway schema in the sandbox workspace, smoke-tests it, deletes it
 #   push to main   checks -> prod         only when an asset folder changed; the 'prod' environment asks the owner to
 #                                         confirm, then only the changed assets are deployed to production
@@ -111,7 +111,7 @@ jobs:
         with: {python-version: "3.12"}
       - run: pip install pyyaml databricks-sdk requests
       - uses: databricks/setup-cli@v1.31.0
-        with: {version: 0.298.0}   # pinned: CI and developer machines must write and read the same bundle state
+        with: {version: 1.31.0}   # pinned: CI and developer machines must write and read the same bundle state; 0.298.0 fails `bundle deploy` with "error downloading Terraform: openpgp: key expired" (Terraform signing-key rotation, Dec 2026)
       - name: Validation run in a throwaway schema
         env:
           ASSETS: ${{ needs.checks.outputs.assets }}
@@ -154,7 +154,7 @@ jobs:
         with: {python-version: "3.12"}
       - run: pip install pyyaml databricks-sdk requests
       - uses: databricks/setup-cli@v1.31.0
-        with: {version: 0.298.0}   # pinned: CI and developer machines must write and read the same bundle state
+        with: {version: 1.31.0}   # pinned: CI and developer machines must write and read the same bundle state; 0.298.0 fails `bundle deploy` with "error downloading Terraform: openpgp: key expired" (Terraform signing-key rotation, Dec 2026)
       - name: Deploy the changed assets to Citizen Prod and smoke test
         env:
           ASSETS: ${{ needs.checks.outputs.assets }}

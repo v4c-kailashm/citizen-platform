@@ -48,6 +48,24 @@ class SpaceRequest(unittest.TestCase):
         self.assertEqual(calls["store"][0]["status"], "Blocked")
 
 
+class SchemaOwner(unittest.TestCase):
+    """The portal service principal creates the schema first, so it owns it and can grant on it."""
+
+    def test_portal_principal_creates_first(self):
+        order = []
+
+        def client(name):
+            sch = mock.Mock()
+            sch.list.return_value = []
+            sch.create.side_effect = lambda **k: order.append(name)
+            return mock.Mock(schemas=sch)
+        user_w, sp_w = client("user"), client("portal")
+        with mock.patch.object(portal, "WorkspaceClient", lambda: sp_w),              mock.patch.object(portal, "uc_grant", lambda *a: (True, "granted")),              mock.patch.object(portal, "_uc_rest", lambda *a, **k: mock.Mock(status_code=404)):
+            msgs, warns, errs = portal.create_space(user_w, "accounting", C, "u@x.com", "p1")
+        self.assertEqual(order, ["portal"])
+        self.assertFalse(errs)
+
+
 class UcGrants(unittest.TestCase):
     """Unity Catalog permissions are changed with PATCH (changes[].add / remove); PUT answers 404 ENDPOINT_NOT_FOUND."""
 

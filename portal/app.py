@@ -784,7 +784,9 @@ def create_space(w, dom, c, user, project):
         errs.append('cannot list schemas in <code>%s</code>: %s' % (cat, e))
         return msgs, warns, errs
     made, detail = None, ''
-    for wc in (w, WorkspaceClient()):
+    # The portal service principal creates the schema first: the creator owns it and can therefore grant on it, so the
+    # portal needs only USE CATALOG + CREATE SCHEMA on sandbox_<domain>, never MANAGE. The signed-in builder is the fallback.
+    for wc in (WorkspaceClient(), w):
         try:
             wc.schemas.create(catalog_name=cat, name=s,
                               comment='project space for %s (owner %s)' % (project, user))
@@ -793,7 +795,7 @@ def create_space(w, dom, c, user, project):
         except Exception as e:
             detail = str(e)
     if made is None:
-        errs.append('creating schema <code>%s.%s</code> failed (also as the portal service principal): %s' % (cat, s, detail))
+        errs.append('creating schema <code>%s.%s</code> failed (as the portal service principal and as you): %s' % (cat, s, detail))
         return msgs, warns, errs
     msgs.append('schema <code>%s.%s</code> created' % (cat, s))
     ok, why = uc_grant(made, 'schema', '%s.%s' % (cat, s), c['builders'], ['USE_SCHEMA', 'SELECT'])
@@ -802,19 +804,16 @@ def create_space(w, dom, c, user, project):
     ok, why = uc_grant(made, 'schema', '%s.%s' % (cat, s), user, ['USE_SCHEMA', 'SELECT', 'CREATE', 'MODIFY'])
     (msgs if ok else errs).append('write grants on <code>%s.%s</code> for the owner <b>%s</b>: %s'
                                   % (cat, s, user, 'USE_SCHEMA, SELECT, CREATE, MODIFY' if ok else why))
+    # Reading standard data (silver/gold.<domain>) is a standing grant for the builder group, set once per domain by an
+    # administrator (see portal/README.md). It is not repeated per project: that would need MANAGE on gold for the portal.
     for ref in ('silver', 'gold'):
-        if _uc_rest(w, 'GET', '/catalogs/%s' % ref).status_code != 200:
-            warns.append('catalog <code>%s</code> does not exist in this workspace, its read grant was skipped' % ref)
-            continue
-        # Standard data is read per domain: USE_CATALOG on the catalog (so it is visible) and read on the domain's own
-        # schema only. A catalog-wide SELECT would let every builder group read every other domain's tables.
         if _uc_rest(w, 'GET', '/schemas/%s.%s' % (ref, dom)).status_code != 200:
-            warns.append('schema <code>%s.%s</code> does not exist, its read grant was skipped' % (ref, dom))
             continue
-        ok, why = uc_grant(w, 'catalog', ref, c['builders'], ['USE_CATALOG'])
-        ok2, why2 = uc_grant(w, 'schema', '%s.%s' % (ref, dom), c['builders'], ['USE_SCHEMA', 'SELECT'])
-        good, bad = ok and ok2, '; '.join(x for x in (why if not ok else '', why2 if not ok2 else '') if x)
-        (msgs if good else errs).append('read grant on <code>%s.%s</code> for %s: %s' % (ref, dom, c['builders'], 'USE_SCHEMA, SELECT' if good else bad))
+        rd = _uc_rest(w, 'GET', '/effective-permissions/schema/%s.%s' % (ref, dom), None)
+        held = [a for a in (rd.json().get('privilege_assignments', []) if rd.status_code == 200 else [])
+                if a.get('principal') == c['builders'] and any(p.get('privilege') in ('SELECT', 'ALL_PRIVILEGES') for p in a.get('privileges', []))]
+        if not held:
+            warns.append('%s has no read access to <code>%s.%s</code> yet: an administrator grants it once per domain (portal/README.md)' % (c['builders'], ref, dom))
     return msgs, warns, errs
 
 

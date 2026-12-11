@@ -817,18 +817,23 @@ def create_space(w, dom, c, user, project):
 
 def create_project_folder(w, dom, c, project):
     '''The shared workspace folder /Projects/<domain>/<project> where the builders save dashboards and pipelines; the
-    portal finds a project's assets there. Idempotent. Returns (message, error).'''
+    portal finds a project's assets there. Idempotent. Returns (message, error).
+    The portal service principal creates it first (it needs CAN_MANAGE on /Workspace/Projects/<domain>, a one-time
+    grant, see README): a builder has no rights on the parent folder. The signed-in user is the fallback.'''
+    from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
     s = slug(project)
     folder = project_folder(dom, s)
-    try:
-        w.workspace.mkdirs(folder)
-        oid = w.workspace.get_status(folder).object_id
-        from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
-        w.permissions.update(request_object_type='directories', request_object_id=str(oid), access_control_list=[
-            AccessControlRequest(group_name=c['builders'], permission_level=PermissionLevel.CAN_EDIT)])
-        return 'workspace folder <code>/Workspace%s</code> ready (%s can edit)' % (folder, c['builders']), None
-    except Exception as e:
-        return None, 'creating the project folder %s failed: %s' % (folder, str(e)[:200])
+    detail = ''
+    for wc in (WorkspaceClient(), w):
+        try:
+            wc.workspace.mkdirs(folder)
+            oid = wc.workspace.get_status(folder).object_id
+            wc.permissions.update(request_object_type='directories', request_object_id=str(oid), access_control_list=[
+                AccessControlRequest(group_name=c['builders'], permission_level=PermissionLevel.CAN_EDIT)])
+            return 'workspace folder <code>/Workspace%s</code> ready (%s can edit)' % (folder, c['builders']), None
+        except Exception as e:
+            detail = str(e)
+    return None, 'creating the project folder %s failed (as the portal and as you): %s' % (folder, detail[:200])
 
 
 def create_git_folder(repo, project, owner):

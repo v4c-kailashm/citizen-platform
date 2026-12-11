@@ -115,3 +115,9 @@ GRANT USE SCHEMA, SELECT ON SCHEMA gold.accounting TO `sbx-accounting`;
 ```
 
 Without the first grant, a space request cannot create the schema as the portal and falls back to the requester.
+
+The portal also creates the project folder, so it needs manage rights on the parent folder of each domain (one-time):
+
+```bash
+databricks permissions update directories <object id of /Workspace/Projects/accounting> --profile <profile>   --json '{"access_control_list":[{"service_principal_name":"<portal service principal client id>","permission_level":"CAN_MANAGE"}]}'
+```

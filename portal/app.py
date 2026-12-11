@@ -729,6 +729,11 @@ def _uc_rest(wc, method, path, body=None):
                             headers=wc.config.authenticate(), json=body, timeout=30)
 
 
+# Unity Catalog has no privilege called CREATE on a schema (it is CREATE_TABLE, CREATE_VOLUME, ...). A builder works freely
+# inside the project schema, so the write grant is ALL_PRIVILEGES on that one schema (MANAGE is not part of it).
+WRITE_PRIVS = ['ALL_PRIVILEGES']
+
+
 def uc_grant(w, securable, full_name, principal, privileges):
     '''Grant privileges on a Unity Catalog securable: PATCH /permissions with changes[].add (the API has no PUT for
     permissions, which answers 404 ENDPOINT_NOT_FOUND). The builder token is tried first, then the portal service
@@ -801,19 +806,11 @@ def create_space(w, dom, c, user, project):
     ok, why = uc_grant(made, 'schema', '%s.%s' % (cat, s), c['builders'], ['USE_SCHEMA', 'SELECT'])
     (msgs if ok else errs).append('read grants on <code>%s.%s</code> for <b>%s</b>: %s'
                                   % (cat, s, c['builders'], 'USE_SCHEMA, SELECT' if ok else why))
-    ok, why = uc_grant(made, 'schema', '%s.%s' % (cat, s), user, ['USE_SCHEMA', 'SELECT', 'CREATE', 'MODIFY'])
+    ok, why = uc_grant(made, 'schema', '%s.%s' % (cat, s), user, WRITE_PRIVS)
     (msgs if ok else errs).append('write grants on <code>%s.%s</code> for the owner <b>%s</b>: %s'
-                                  % (cat, s, user, 'USE_SCHEMA, SELECT, CREATE, MODIFY' if ok else why))
+                                  % (cat, s, user, 'ALL PRIVILEGES on the project schema' if ok else why))
     # Reading standard data (silver/gold.<domain>) is a standing grant for the builder group, set once per domain by an
-    # administrator (see portal/README.md). It is not repeated per project: that would need MANAGE on gold for the portal.
-    for ref in ('silver', 'gold'):
-        if _uc_rest(w, 'GET', '/schemas/%s.%s' % (ref, dom)).status_code != 200:
-            continue
-        rd = _uc_rest(w, 'GET', '/effective-permissions/schema/%s.%s' % (ref, dom), None)
-        held = [a for a in (rd.json().get('privilege_assignments', []) if rd.status_code == 200 else [])
-                if a.get('principal') == c['builders'] and any(p.get('privilege') in ('SELECT', 'ALL_PRIVILEGES') for p in a.get('privileges', []))]
-        if not held:
-            warns.append('%s has no read access to <code>%s.%s</code> yet: an administrator grants it once per domain (portal/README.md)' % (c['builders'], ref, dom))
+    # administrator (portal/README.md); the portal cannot read grants it does not manage, so it does not check them here.
     return msgs, warns, errs
 
 
@@ -1551,7 +1548,7 @@ def members_tab():
                         len(memb['members'])))
         wri = {x.lower() for x in memb['writers']}
         for m in memb['members']:
-            grants = 'USE_SCHEMA, SELECT, CREATE, MODIFY (co-builder)' if m.lower() in wri else 'USE_SCHEMA, SELECT (read)'
+            grants = 'ALL PRIVILEGES on the project schema (co-builder)' if m.lower() in wri else 'USE_SCHEMA, SELECT (read)'
             rem = ('<form method=post action=/members_remove><input type=hidden name=project value="%s">'
                    '<input type=hidden name=member value="%s"><button class=btn>Remove</button></form>' % (s, m)) if can else ''
             body.append('<tr><td>%s</td><td><small>%s</small></td><td>%s</td></tr>' % (m, grants, rem))
@@ -1599,7 +1596,7 @@ def members_add():
     crew = sorted(set(memb['members'] + [member]), key=lambda x: x.lower())
     writers = [x for x in memb['writers'] if x.lower() != member.lower()] + ([member] if co else [])
     ok, why = write_project_members(c['repo'], s, memb['owner'], crew, writers)
-    privs = ['USE_SCHEMA', 'SELECT'] + (['CREATE', 'MODIFY'] if co else [])
+    privs = WRITE_PRIVS if co else ['USE_SCHEMA', 'SELECT']
     state = ('<p class=pass>Membership saved to <code>dev/%s/members.yml</code> (owner %s).</p>' % (s, memb['owner'])
              if ok else '<p class=fail>Could not save the membership record: %s</p>' % why)
     if ok:

@@ -82,6 +82,27 @@ class PromotionByProject(unittest.TestCase):
         done.assert_not_called()
 
 
+class BackupContact(unittest.TestCase):
+    """The backup is its own field: a colleague other than the owner, never the business owner by accident."""
+
+    def submit(self, backup, business_owner="boss@x.com"):
+        stop = RuntimeError("past the backup check")
+        data = {"project": "p1", "business_owner": business_owner, "backup": backup}
+        with portal.app.test_request_context("/promote", method="POST", data=data),              mock.patch.object(portal, "project_members", lambda repo, p: {"owner": "a@x.com", "members": [], "writers": []}),              mock.patch.object(portal, "_my_projects", lambda *a: ["p1"]),              mock.patch.object(portal, "_promotion_form", lambda *a, **k: "FORM:" + k.get("err", "")),              mock.patch.object(portal, "page", lambda body, cur="/": body),              mock.patch.object(portal, "build_project_bundle", mock.Mock(side_effect=stop)):
+            try:
+                return portal._do_promote(object(), "a@x.com", "accounting", C, "p1", [("dashboard", "d")], portal.request.form)
+            except RuntimeError as e:
+                return str(e)
+
+    def test_missing_or_same_person_is_refused(self):
+        for bad in ("", "no-at-sign", "a@x.com", "A@other.com"):
+            self.assertIn("Name a backup contact", self.submit(bad), bad)
+
+    def test_a_colleague_passes_the_check(self):
+        self.assertEqual(self.submit("colleague@x.com"), "past the backup check")
+        self.assertEqual(self.submit("colleague@x.com", business_owner="a@x.com"), "past the backup check")   # business owner may be the owner
+
+
 class BuildPanel(unittest.TestCase):
     def test_tells_the_user_where_to_work(self):
         with mock.patch.object(portal, "project_folder_url", lambda d, p: "https://h/browse/folders/42"):

@@ -48,6 +48,39 @@ class SpaceRequest(unittest.TestCase):
         self.assertEqual(calls["store"][0]["status"], "Blocked")
 
 
+class UcGrants(unittest.TestCase):
+    """Unity Catalog permissions are changed with PATCH (changes[].add / remove); PUT answers 404 ENDPOINT_NOT_FOUND."""
+
+    def run_grant(self, fn, *args, held=None):
+        calls = []
+
+        def rest(wc, method, path, body=None):
+            calls.append((method, path, body))
+            if method == "GET":
+                return mock.Mock(status_code=200, json=lambda: {"privilege_assignments": held or []})
+            return mock.Mock(status_code=200, text="")
+        with mock.patch.object(portal, "_uc_rest", rest), mock.patch.object(portal, "WorkspaceClient", lambda: object()):
+            return fn(object(), *args), calls
+
+    def test_grant_uses_patch_add(self):
+        (ok, _), calls = self.run_grant(portal.uc_grant, "schema", "sandbox_accounting.p", "sbx-accounting", ["USE_SCHEMA", "SELECT"])
+        self.assertTrue(ok)
+        self.assertEqual(calls[0], ("PATCH", "/permissions/schema/sandbox_accounting.p",
+                                    {"changes": [{"principal": "sbx-accounting", "add": ["USE_SCHEMA", "SELECT"]}]}))
+
+    def test_revoke_removes_what_is_held(self):
+        held = [{"principal": "bob@x.com", "privileges": ["SELECT", "MODIFY"]}, {"principal": "other", "privileges": ["ALL_PRIVILEGES"]}]
+        (ok, msg), calls = self.run_grant(portal.uc_revoke, "schema", "c.s", "bob@x.com", held=held)
+        self.assertEqual((ok, msg), (True, "revoked"))
+        self.assertEqual(calls[1][0:2], ("PATCH", "/permissions/schema/c.s"))
+        self.assertEqual(calls[1][2], {"changes": [{"principal": "bob@x.com", "remove": ["SELECT", "MODIFY"]}]})
+
+    def test_revoke_with_nothing_held(self):
+        (ok, msg), calls = self.run_grant(portal.uc_revoke, "schema", "c.s", "bob@x.com", held=[])
+        self.assertEqual((ok, msg), (True, "nothing to revoke"))
+        self.assertEqual(len(calls), 1)
+
+
 class GithubToken(unittest.TestCase):
     def test_trailing_newline_is_stripped(self):
         tok = 'ghp_abc' + chr(13) + chr(10)

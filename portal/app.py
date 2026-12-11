@@ -730,13 +730,14 @@ def _uc_rest(wc, method, path, body=None):
 
 
 def uc_grant(w, securable, full_name, principal, privileges):
-    '''PUT a Unity Catalog grant; the builder token is tried first, then the portal
-    service principal, because catalog-level rights often sit with the portal SP.'''
+    '''Grant privileges on a Unity Catalog securable: PATCH /permissions with changes[].add (the API has no PUT for
+    permissions, which answers 404 ENDPOINT_NOT_FOUND). The builder token is tried first, then the portal service
+    principal, because catalog-level rights often sit with the portal SP.'''
     detail = 'not attempted'
     for wc in (w, WorkspaceClient()):
         try:
-            r = _uc_rest(wc, 'PUT', '/permissions/%s/%s' % (securable, full_name),
-                         {'changes': [{'principal': principal, 'privileges': privileges}]})
+            r = _uc_rest(wc, 'PATCH', '/permissions/%s/%s' % (securable, full_name),
+                         {'changes': [{'principal': principal, 'add': list(privileges)}]})
             if r.status_code in (200, 201):
                 return True, 'granted'
             detail = 'HTTP %s %s' % (r.status_code, r.text[:150])
@@ -746,13 +747,21 @@ def uc_grant(w, securable, full_name, principal, privileges):
 
 
 def uc_revoke(w, securable, full_name, principal):
-    '''Best-effort removal of all privileges a principal holds on a securable (an
-    empty privilege list clears them); builder token first, then the portal SP.'''
+    '''Remove every privilege a principal holds directly on a securable: read the current grants, then PATCH
+    changes[].remove with them. Builder token first, then the portal service principal.'''
     detail = 'not attempted'
     for wc in (w, WorkspaceClient()):
         try:
-            r = _uc_rest(wc, 'PUT', '/permissions/%s/%s' % (securable, full_name),
-                         {'changes': [{'principal': principal, 'privileges': []}]})
+            path = '/permissions/%s/%s' % (securable, full_name)
+            cur = _uc_rest(wc, 'GET', path)
+            if cur.status_code != 200:
+                detail = 'HTTP %s %s' % (cur.status_code, cur.text[:150])
+                continue
+            held = [p for a in cur.json().get('privilege_assignments', [])
+                    if (a.get('principal') or '').lower() == (principal or '').lower() for p in a.get('privileges', [])]
+            if not held:
+                return True, 'nothing to revoke'
+            r = _uc_rest(wc, 'PATCH', path, {'changes': [{'principal': principal, 'remove': held}]})
             if r.status_code in (200, 201):
                 return True, 'revoked'
             detail = 'HTTP %s %s' % (r.status_code, r.text[:150])
@@ -797,8 +806,15 @@ def create_space(w, dom, c, user, project):
         if _uc_rest(w, 'GET', '/catalogs/%s' % ref).status_code != 200:
             warns.append('catalog <code>%s</code> does not exist in this workspace, its read grant was skipped' % ref)
             continue
-        ok, why = uc_grant(w, 'catalog', ref, c['builders'], ['USE_CATALOG', 'SELECT'])
-        (msgs if ok else errs).append('read grant on catalog <code>%s</code> for %s: %s' % (ref, c['builders'], why))
+        # Standard data is read per domain: USE_CATALOG on the catalog (so it is visible) and read on the domain's own
+        # schema only. A catalog-wide SELECT would let every builder group read every other domain's tables.
+        if _uc_rest(w, 'GET', '/schemas/%s.%s' % (ref, dom)).status_code != 200:
+            warns.append('schema <code>%s.%s</code> does not exist, its read grant was skipped' % (ref, dom))
+            continue
+        ok, why = uc_grant(w, 'catalog', ref, c['builders'], ['USE_CATALOG'])
+        ok2, why2 = uc_grant(w, 'schema', '%s.%s' % (ref, dom), c['builders'], ['USE_SCHEMA', 'SELECT'])
+        good, bad = ok and ok2, '; '.join(x for x in (why if not ok else '', why2 if not ok2 else '') if x)
+        (msgs if good else errs).append('read grant on <code>%s.%s</code> for %s: %s' % (ref, dom, c['builders'], 'USE_SCHEMA, SELECT' if good else bad))
     return msgs, warns, errs
 
 

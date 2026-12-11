@@ -42,12 +42,12 @@ class Workflows(unittest.TestCase):
         self.assertIn("any == 'true'", jobs["prod"]["if"])
         self.assertEqual(jobs["prod"]["environment"], "prod")
 
-    def test_platform_code_comes_from_the_same_commit_as_the_workflow(self):
-        """A stale pin once ran old checks in every domain repo: by default the checks are the workflow's own commit."""
+    def test_platform_code_follows_the_major_tag_of_the_workflow(self):
+        """Callers use promote.yml@v4 and the checks default to v4: one tag, moved only by the release workflow."""
         doc = load("promote.yml")
-        self.assertEqual(doc[True if True in doc else "on"]["workflow_call"]["inputs"]["platform_ref"]["default"], "")
+        self.assertEqual(triggers(doc)["workflow_call"]["inputs"]["platform_ref"]["default"], "v4")
         text = (WF / "promote.yml").read_text(encoding="utf-8")
-        self.assertEqual(text.count("inputs.platform_ref || github.job_workflow_sha"), 3)   # checks, validate, prod
+        self.assertEqual(text.count("ref: ${{ inputs.platform_ref }}"), 3)   # checks, validate, prod
 
     def test_deploys_do_not_cancel_and_validation_does(self):
         jobs = load("promote.yml")["jobs"]

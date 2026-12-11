@@ -48,6 +48,14 @@ class SpaceRequest(unittest.TestCase):
         self.assertEqual(calls["store"][0]["status"], "Blocked")
 
 
+class WorkflowTemplate(unittest.TestCase):
+    def test_dev_only_pushes_do_not_run_promote(self):
+        import yaml
+        wf = yaml.safe_load(portal.PROMOTE_WORKFLOW)
+        self.assertEqual(wf[True]["push"]["paths-ignore"], ["dev/**"])   # PyYAML reads the key "on" as True
+        self.assertIn("promote.yml@v4", portal.PROMOTE_WORKFLOW)
+
+
 class SchemaOwner(unittest.TestCase):
     """The portal service principal creates the schema first, so it owns it and can grant on it."""
 

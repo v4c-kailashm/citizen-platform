@@ -60,10 +60,14 @@ class SchemaOwner(unittest.TestCase):
             sch.create.side_effect = lambda **k: order.append(name)
             return mock.Mock(schemas=sch)
         user_w, sp_w = client("user"), client("portal")
-        with mock.patch.object(portal, "WorkspaceClient", lambda: sp_w),              mock.patch.object(portal, "uc_grant", lambda *a: (True, "granted")),              mock.patch.object(portal, "_uc_rest", lambda *a, **k: mock.Mock(status_code=404)):
+        grants = []
+        with mock.patch.object(portal, "WorkspaceClient", lambda: sp_w),              mock.patch.object(portal, "uc_grant", lambda w, sec, name, who, privs: grants.append((sec, who, list(privs))) or (True, "granted")),             mock.patch.object(portal, "_uc_rest", lambda *a, **k: mock.Mock(status_code=404)):
             msgs, warns, errs = portal.create_space(user_w, "accounting", C, "u@x.com", "p1")
         self.assertEqual(order, ["portal"])
         self.assertFalse(errs)
+        # only privileges Unity Catalog knows: there is no plain CREATE on a schema
+        self.assertIn(("schema", "u@x.com", ["ALL_PRIVILEGES"]), grants)
+        self.assertNotIn("CREATE", [x for g in grants for x in g[2]])
 
 
 class UcGrants(unittest.TestCase):

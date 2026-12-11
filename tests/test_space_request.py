@@ -50,13 +50,12 @@ class SpaceRequest(unittest.TestCase):
 
 class GithubToken(unittest.TestCase):
     def test_trailing_newline_is_stripped(self):
-        with mock.patch.dict("os.environ", {"GITHUB_TOKEN": "ghp_abc
-"}):
-            self.assertEqual(portal._gh_headers()["Authorization"], "Bearer ghp_abc")
+        tok = 'ghp_abc' + chr(13) + chr(10)
+        with mock.patch.dict('os.environ', {'GITHUB_TOKEN': tok}):
+            self.assertEqual(portal._gh_headers()['Authorization'], 'Bearer ghp_abc')
 
     def test_no_token_no_headers(self):
-        with mock.patch.dict("os.environ", {"GITHUB_TOKEN": " 
-"}):
+        with mock.patch.dict('os.environ', {'GITHUB_TOKEN': ' ' + chr(10)}):
             self.assertIsNone(portal._gh_headers())
 
 

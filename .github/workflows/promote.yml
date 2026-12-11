@@ -1,17 +1,24 @@
-# Reusable workflow, v4: sandbox -> validation gate -> production. There is no permanent staging environment:
-# the validation run IS the staging step. Domain repos call it pinned to a tag:
+# Reusable workflow (v4): sandbox -> validation gate -> production. There is no permanent staging environment: the
+# validation run IS the staging step. Domain repos call it pinned to a major tag:
 #   uses: v4c-kailashm/citizen-platform/.github/workflows/promote.yml@v4
+# The tag moves only through the "release" workflow of this repo (tested, versioned), never by hand.
 #
-#   pull request  ->  checks  ->  validate   (throwaway schema in the sandbox workspace, deleted afterwards)
-#   merge to main ->  checks  ->  prod       (the owner confirms: PR approval, then the 'prod' environment reviewer)
+# What runs, and when (docs/WORKFLOWS.md has the full picture):
 #
-# Auth in this demo: OAuth client secret of the domain service principal. The sandbox principal runs the validation
-# (repo secret DBX_SANDBOX_SP_CLIENT_SECRET); the prod principal deploys (secret DBX_PROD_SP_CLIENT_SECRET, held in the
-# gated 'prod' environment). TARGET design: GitHub OIDC with a federation policy, so no stored secret. The free demo
-# workspaces have no account console, so federation could not be set up here.
+#   pull request   checks -> validate     checks run for the asset folders the PR touches; validate deploys each of them
+#                                         into a throwaway schema in the sandbox workspace, smoke-tests it, deletes it
+#   push to main   checks -> prod         only when an asset folder changed; the 'prod' environment asks the owner to
+#                                         confirm, then only the changed assets are deployed to production
+#   nothing to deploy (README, dev/, docs): checks report success in seconds, nothing waits for anyone.
+#
+# Auth in this demo: OAuth client secret of the domain service principal. The sandbox principal runs the checks and the
+# validation (repo secret DBX_SANDBOX_SP_CLIENT_SECRET); the prod principal deploys (DBX_PROD_SP_CLIENT_SECRET, held in the
+# gated 'prod' environment, which is why callers pass `secrets: inherit`: an environment secret cannot be handed over
+# explicitly). TARGET design: GitHub OIDC with a federation policy, so no stored secret; the free demo workspaces have no
+# account console, so federation could not be set up here.
 #
 # Callers store the hosts and client IDs as repo variables (DBX_SANDBOX_HOST, DBX_SANDBOX_SP_CLIENT_ID, DBX_PROD_HOST,
-# DBX_PROD_SP_CLIENT_ID) and pass the secrets with secrets: inherit.
+# DBX_PROD_SP_CLIENT_ID).
 name: promote
 on:
   workflow_call:
@@ -20,14 +27,23 @@ on:
       sandbox_client_id: {type: string, required: true}   # application ID of sp-<domain>-sbx
       prod_host: {type: string, required: true}           # URL of the prod workspace
       prod_client_id: {type: string, required: true}      # application ID of sp-<domain>-prod
-      platform_ref: {type: string, required: false, default: v4}   # which citizen-platform version supplies the checks
+      # Which citizen-platform version supplies the checks and scripts. It must be the same version as this workflow file:
+      # callers use promote.yml@v4, so the default is v4 and both move together when the release workflow moves the tag.
+      # To try a branch, point the caller at promote.yml@<branch> AND pass platform_ref: <branch>.
+      platform_ref: {type: string, required: false, default: v4}
 
 permissions:
   contents: read
 
 jobs:
+  # Always runs, always quick: it decides what the later jobs have to do. Branch protection requires this job
+  # ("promote / checks"), so it must report on every pull request, including documentation-only ones.
   checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      assets: ${{ steps.changes.outputs.assets }}   # space separated asset folders touched by this change
+      any: ${{ steps.changes.outputs.any }}         # 'true' when there is at least one
     env:
       DATABRICKS_HOST: ${{ inputs.sandbox_host }}
     steps:
@@ -37,7 +53,7 @@ jobs:
             ''|*TODO*) echo "::error::No usable sandbox host. Pass sandbox_host from the caller workflow."; exit 1;;
           esac
       - uses: actions/checkout@v4
-        with: {fetch-depth: 0}      # full history, so the secret scan can see the pull request range
+        with: {fetch-depth: 0}      # full history: change detection and the secret scan need the range
       - uses: actions/checkout@v4   # citizen-platform is public: no key or token is needed
         with:
           repository: v4c-kailashm/citizen-platform
@@ -45,30 +61,43 @@ jobs:
           path: platform
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install pyyaml sqlglot databricks-sdk
-      - name: Standards checks, every asset
-        run: |
-          fail=0
-          for d in $(find . -name asset.yml -not -path './platform/*' -exec dirname {} \;); do
-            python platform/run_checks.py "$d" || fail=1
-          done
-          exit $fail
+      - name: Which assets does this change touch?
+        id: changes
         env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.sha }}
+          INFRA: ${{ github.event_name == 'pull_request' && '--infra-all' || '' }}
+        run: python platform/ci/changed_assets.py --base "$BASE" --head "$HEAD" --exclude platform $INFRA --github-output
+      - name: Standards checks, changed assets
+        if: steps.changes.outputs.any == 'true'
+        env:
+          ASSETS: ${{ steps.changes.outputs.assets }}
           SENSITIVITY_SOURCE: unity-catalog   # read real column tags; never the mock file
           DATABRICKS_CLIENT_ID: ${{ inputs.sandbox_client_id }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_SANDBOX_SP_CLIENT_SECRET }}
+        run: |
+          pip install pyyaml sqlglot databricks-sdk
+          fail=0
+          for d in $ASSETS; do
+            python platform/run_checks.py "$d" || fail=1
+          done
+          exit $fail
       - name: Secret scan
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@v2.3.9
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # The validation run replaces staging. Each asset is deployed into a throwaway schema in the sandbox workspace and
-  # smoke-tested there (DDL, pipelines and jobs, dashboards, apps, data checks, determinism); everything is deleted
-  # afterwards, whatever the result. Runs before the merge, so a failing run blocks the pull request.
+  # The validation run replaces staging. Each changed asset is deployed into a throwaway schema in the sandbox workspace
+  # and smoke-tested there (DDL, pipelines and jobs, dashboards, apps, data checks, determinism); everything is deleted
+  # afterwards, whatever the result. It runs before the merge, so a failing run blocks the pull request.
   validate:
     needs: checks
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && needs.checks.outputs.any == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:                   # a newer push to the same pull request replaces a run that is still going
+      group: validate-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     env:
       DATABRICKS_HOST: ${{ inputs.sandbox_host }}
     steps:
@@ -81,24 +110,32 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install pyyaml databricks-sdk requests
-      - uses: databricks/setup-cli@main
+      - uses: databricks/setup-cli@v1.31.0
         with: {version: 0.298.0}   # pinned: CI and developer machines must write and read the same bundle state
       - name: Validation run in a throwaway schema
+        env:
+          ASSETS: ${{ needs.checks.outputs.assets }}
+          DATABRICKS_CLIENT_ID: ${{ inputs.sandbox_client_id }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_SANDBOX_SP_CLIENT_SECRET }}
         run: |
           fail=0
-          for d in $(find . -name asset.yml -not -path './platform/*' -exec dirname {} \;); do
+          for d in $ASSETS; do
             python platform/smoke/run_sandbox_validation.py "$d" || fail=1
           done
           exit $fail
-        env:
-          DATABRICKS_CLIENT_ID: ${{ inputs.sandbox_client_id }}
-          DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_SANDBOX_SP_CLIENT_SECRET }}
 
+  # Production. Starts only when a merged change touched an asset, waits for the owner on the 'prod' environment, and
+  # deploys only the changed assets. One deployment at a time per repository: when several merges queue up, only the newest
+  # waits for approval (the older pending ones are replaced), and a deployment that is running is never cancelled.
   prod:
     needs: checks
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.checks.outputs.any == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     environment: prod        # required reviewer = the owner / domain lead confirms here
+    concurrency:
+      group: prod-${{ github.repository }}
+      cancel-in-progress: false
     env:
       DATABRICKS_HOST: ${{ inputs.prod_host }}
     steps:
@@ -116,14 +153,15 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install pyyaml databricks-sdk requests
-      - uses: databricks/setup-cli@main
+      - uses: databricks/setup-cli@v1.31.0
         with: {version: 0.298.0}   # pinned: CI and developer machines must write and read the same bundle state
-      - name: Deploy to Citizen Prod and smoke test
+      - name: Deploy the changed assets to Citizen Prod and smoke test
+        env:
+          ASSETS: ${{ needs.checks.outputs.assets }}
+          DATABRICKS_CLIENT_ID: ${{ inputs.prod_client_id }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_PROD_SP_CLIENT_SECRET }}
         run: |
-          for d in $(find . -name asset.yml -not -path './platform/*' -exec dirname {} \;); do
+          for d in $ASSETS; do
             (cd "$d" && databricks bundle deploy -t prod)
             python platform/smoke/run_smoke.py "$d" prod
           done
-        env:
-          DATABRICKS_CLIENT_ID: ${{ inputs.prod_client_id }}
-          DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_PROD_SP_CLIENT_SECRET }}

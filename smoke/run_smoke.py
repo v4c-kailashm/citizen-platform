@@ -44,6 +44,7 @@ TIME_LIMIT = int(os.environ.get("SMOKE_TIME_LIMIT_SECONDS", "1800"))
 DETERMINISM = os.environ.get("SMOKE_CHECK_DETERMINISM", "") == "1"
 POLL_S = 5   # poll jobs/pipelines every 5s (was 10): tighter feedback, faster TIMEOUT detection
 
+
 def resources():
     '''{kind: {key: body}} across the bundle's resource files.'''
     out = {}
@@ -54,15 +55,19 @@ def resources():
                 out.setdefault(kind, {})[k] = v or {}
     return out
 
+
 def resource_keys(kind_key):
     return sorted(resources().get(kind_key, {}))
+
 
 def subst(s):
     return re.sub(r"\$\{var\.(\w+)\}", lambda m: str(vars_.get(m.group(1), m.group(0))), str(s))
 
+
 def q(name):
     """Backtick-quote each part of a dotted name: schemas like project-a contain hyphens."""
     return ".".join("`%s`" % part.replace("`", "") for part in str(name).split("."))
+
 
 def sql(statement):
     res = w.statement_execution.execute_statement(
@@ -70,6 +75,7 @@ def sql(statement):
     if res.status.state.value != "SUCCEEDED":
         raise RuntimeError("statement failed: %s" % (getattr(res.status, "error", None) or res.status.state))
     return (res.result.data_array if res.result else None) or []
+
 
 # ------------------------------------------------------------------ DDL, dashboards, apps
 def smoke_ddl():
@@ -82,6 +88,7 @@ def smoke_ddl():
         except Exception as e:
             print("FAIL ddl %s: %s" % (p.relative_to(asset), e))
             failed.append("ddl:%s" % p.name)
+
 
 def smoke_dashboards():
     global tested
@@ -96,6 +103,7 @@ def smoke_dashboards():
             print("%s dashboard %s, dataset %s: %d row(s)" % ("PASS" if ok else "FAIL", lvdash.stem, ds["name"], len(rows)))
             if not ok:
                 failed.append("%s/%s" % (lvdash.stem, ds["name"]))
+
 
 def smoke_app(key):
     global tested
@@ -116,6 +124,7 @@ def smoke_app(key):
     print("%s app %s /health: HTTP %s" % ("PASS" if ok else "FAIL", name, r.status_code))
     if not ok:
         failed.append(name + "/health")
+
 
 # ------------------------------------------------------------------ jobs
 def deployed_job_id(name):
@@ -163,6 +172,7 @@ def smoke_job(key):
     if not ok:
         failed.append("job:%s" % key)
     return ok
+
 
 # ------------------------------------------------------------------ pipelines
 def deployed_pipeline_id(name):

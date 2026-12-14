@@ -5,6 +5,8 @@ The validation run replaces staging as the pre-merge step: the project bundle is
 THROWAWAY schema inside sandbox_<domain> in this (sandbox) workspace, the full smoke suite
 (run_smoke.py: DDL, dashboards, apps, jobs, pipelines, data checks, determinism) runs against it as
 the authenticating service principal, and the schema is deleted afterwards no matter what happened.
+Pipeline NAMES are workspace-global (unlike tables and schemas), so the validation target renames
+them into unique per-run names - a project's real pipeline must never block its own validation.
 
 Everything happens in the workspace the environment authenticates to (DATABRICKS_HOST etc.), so in
 CI point those variables at the sandbox workspace with the domain service principal. Optional
@@ -44,8 +46,17 @@ if not wh:
 
 # App names: lowercase letters, digits and hyphens, at most 30 characters, unique per run.
 appvars = {}
+pipevars = {}   # {resource key: unique pipeline name}; see the per-target override below
 for p in sorted((asset / "resources").glob("*.yml")):
     body = (yaml.safe_load(p.read_text(encoding="utf-8")) or {}).get("resources") or {}
+    for k, spec in ((body.get("pipelines") or {}) or {}).items():
+        # Pipeline names are workspace-global: deploying the validation copy with the project's real
+        # name dies with 409 RESOURCE_CONFLICT once the real pipeline exists in the workspace. Give
+        # every pipeline a unique per-run name, the same scheme the apps already use.
+        orig = str((spec or {}).get("name") or k)
+        tail = "-%d" % (stamp % 10**6)
+        base = re.sub(r"[^a-z0-9]+", "-", orig.lower()).strip("-")
+        pipevars[k] = ("v-" + base)[:60 - len(tail)].rstrip("-") + tail
     for k in ((body.get("apps") or {}) or {}):
         tail = "-%d" % (stamp % 10**6)
         base = re.sub(r"[^a-z0-9]+", "-", k.lower()).strip("-")
@@ -66,12 +77,17 @@ try:
     for k, v in list(base_vars.items()):
         if k.startswith("lakebase_"):
             base_vars[k] = re.sub(r"-(stg|prod)(?=/|$)", "-sbx", str(v))
-    doc.setdefault("targets", {})["sandbox-validation"] = {
+    tgt = {
         "mode": "production",
         "workspace": {"host": w.config.host,
                       "root_path": "/Workspace/citizen/%s/validation/%s" % (dom, schema)},
         "variables": {**base_vars, "warehouse_id": wh, "citizen_catalog": cat, "citizen_schema": schema, **appvars},
     }
+    if pipevars:
+        # Per-target resource override: the validation copies of the pipelines get unique names, so
+        # they can never collide with (or leak onto) the project's real pipelines.
+        tgt["resources"] = {"pipelines": {k: {"name": n} for k, n in pipevars.items()}}
+    doc.setdefault("targets", {})["sandbox-validation"] = tgt
     db.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     subprocess.run(["databricks", "bundle", "deploy", "-t", "sandbox-validation"], cwd=asset, check=True)
     # Determinism (SMOKE_CHECK_DETERMINISM=1) is inherited from the environment instead of forced here:

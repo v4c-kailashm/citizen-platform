@@ -42,7 +42,7 @@ failed, notes, tested = [], [], 0
 
 TIME_LIMIT = int(os.environ.get("SMOKE_TIME_LIMIT_SECONDS", "1800"))
 DETERMINISM = os.environ.get("SMOKE_CHECK_DETERMINISM", "") == "1"
-POLL_S = 10
+POLL_S = 5   # poll jobs/pipelines every 5s (was 10): tighter feedback, faster TIMEOUT detection
 
 
 def resources():

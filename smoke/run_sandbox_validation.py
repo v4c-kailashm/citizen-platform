@@ -8,7 +8,9 @@ the authenticating service principal, and the schema is deleted afterwards no ma
 
 Everything happens in the workspace the environment authenticates to (DATABRICKS_HOST etc.), so in
 CI point those variables at the sandbox workspace with the domain service principal. Optional
-SMOKE_WAREHOUSE_ID selects the SQL warehouse (otherwise the first warehouse is used).
+SMOKE_WAREHOUSE_ID selects the SQL warehouse (otherwise the first warehouse is used). Determinism
+is opt-in: SMOKE_CHECK_DETERMINISM=1 makes the smoke suite re-run jobs and pipelines and compare
+output fingerprints - it roughly doubles validation time, so routine pull-request pushes skip it.
 """
 import os
 import pathlib
@@ -72,7 +74,11 @@ try:
     }
     db.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     subprocess.run(["databricks", "bundle", "deploy", "-t", "sandbox-validation"], cwd=asset, check=True)
-    env = dict(os.environ, SMOKE_CHECK_DETERMINISM="1")
+    # Determinism (SMOKE_CHECK_DETERMINISM=1) is inherited from the environment instead of forced here:
+    # the caller decides whether jobs and pipelines run a second time for the fingerprint comparison.
+    # It roughly doubles validation time, so routine pull-request pushes skip it; the portal's
+    # owner-triggered validation run keeps it on as the final gate.
+    env = dict(os.environ)
     rc = subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve().parent / "run_smoke.py"),
                          str(asset), "sandbox-validation"], env=env).returncode
 finally:

@@ -187,6 +187,13 @@ def deployed_pipeline_id(name):
     return None
 
 
+def pipeline_name(key):
+    '''The pipeline name as the deploy resolved it: a target's resource override wins over the resource
+    file's name (run_sandbox_validation renames pipelines into unique per-run names in its target).'''
+    t = ((bundle.get("targets", {}).get(target, {}) or {}).get("resources") or {}).get("pipelines") or {}
+    return subst((t.get(key) or resources().get("pipelines", {}).get(key) or {}).get("name") or key)
+
+
 def run_pipeline(pid):
     '''Start an update and wait for it. Returns (state, seconds).'''
     started = time.time()
@@ -205,7 +212,7 @@ def run_pipeline(pid):
 def smoke_pipeline(key):
     global tested
     tested += 1
-    name = subst((resources().get("pipelines", {}).get(key) or {}).get("name") or key)
+    name = pipeline_name(key)
     pid = deployed_pipeline_id(name)
     if pid is None:
         print("FAIL pipeline %s: no deployed pipeline named '%s'" % (key, name))

@@ -7,6 +7,9 @@ THROWAWAY schema inside sandbox_<domain> in this (sandbox) workspace, the full s
 the authenticating service principal, and the schema is deleted afterwards no matter what happened.
 Pipeline NAMES are workspace-global (unlike tables and schemas), so the validation target renames
 them into unique per-run names - a project's real pipeline must never block its own validation.
+The validation copies also run ONE-SHOT (continuous: false): a serverless pipeline with materialized
+views auto-starts a refresh on deploy, and the smoke suite's own update would queue behind that - two
+back-to-back full refreshes for one tiny dataset, more than double the wall time.
 
 Everything happens in the workspace the environment authenticates to (DATABRICKS_HOST etc.), so in
 CI point those variables at the sandbox workspace with the domain service principal. Optional
@@ -85,8 +88,13 @@ try:
     }
     if pipevars:
         # Per-target resource override: the validation copies of the pipelines get unique names, so
-        # they can never collide with (or leak onto) the project's real pipelines.
-        tgt["resources"] = {"pipelines": {k: {"name": n} for k, n in pipevars.items()}}
+        # they can never collide with (or leak onto) the project's real pipelines. continuous: False
+        # makes them one-shot: a serverless pipeline with materialized views auto-starts a refresh
+        # right when the deploy creates it, and the smoke suite then triggers its own update, which
+        # queues behind the auto-started one - two back-to-back full refreshes of the same tiny
+        # dataset (observed: >15 min wall time, then the SMOKE_TIME_LIMIT_SECONDS TIMEOUT failure).
+        # Validation only needs the one refresh the smoke suite runs and polls.
+        tgt["resources"] = {"pipelines": {k: {"name": n, "continuous": False} for k, n in pipevars.items()}}
     doc.setdefault("targets", {})["sandbox-validation"] = tgt
     db.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     subprocess.run(["databricks", "bundle", "deploy", "-t", "sandbox-validation"], cwd=asset, check=True)

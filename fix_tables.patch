@@ -1,0 +1,25 @@
+--- a/portal/app.py
++++ b/portal/app.py
+@@ -355,7 +355,22 @@ def project_assets(w, dom, project):
+             if found:
+                 break
+         except Exception:
+             continue
++    # tables: non-VIEW tables in the project's own sandbox schema. Bundles
++    # cannot deploy tables directly, so the DDL is exported as
++    # src/<table>/<table>.sql and a sql_task job re-creates the table in the
++    # target environment (CREATE TABLE IF NOT EXISTS).
++    for wc in (w, WorkspaceClient()):
++        try:
++            found = False
++            for t in wc.tables.list(catalog_name='sandbox_%s' % dom, schema_name=s):
++                if t.name and 'VIEW' not in (t.table_type or ''):
++                    out.append(dict(kind='table', id=t.full_name, name=t.name, creator=t.created_by))
++                    found = True
++            if found:
++                break
++        except Exception:
++            continue
+     seen, uniq = set(), []
+     for a in out:
+         k = (a['kind'], a['id'])

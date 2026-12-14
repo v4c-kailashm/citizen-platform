@@ -25,12 +25,15 @@ on:
     inputs:
       sandbox_host: {type: string, required: true}        # URL of the sandbox workspace, where the validation run happens
       sandbox_client_id: {type: string, required: true}   # application ID of sp-<domain>-sbx
-      prod_host: {type: string, required: true}           # URL of the prod workspace
-      prod_client_id: {type: string, required: true}      # application ID of sp-<domain>-prod
+      prod_host: {type: string, required: true}          # URL of the prod workspace
+      prod_client_id: {type: string, required: true}     # application ID of sp-<domain>-prod
       # Which citizen-platform version supplies the checks and scripts. It must be the same version as this workflow file:
       # callers use promote.yml@v4, so the default is v4 and both move together when the release workflow moves the tag.
-      # To try a branch, point the caller at promote.yml@<branch> AND pass platform_ref: <branch>.
       platform_ref: {type: string, required: false, default: v4}
+      # Determinism check: re-run jobs/pipelines in validation and compare output fingerprints. It roughly doubles
+      # validation time, so it is off for routine pull-request pushes; pass determinism: true for the full gate
+      # (the portal's owner-triggered "Run validation now" always runs it).
+      determinism: {type: boolean, required: false, default: false}
 
 permissions:
   contents: read
@@ -90,6 +93,9 @@ jobs:
   # The validation run replaces staging. Each changed asset is deployed into a throwaway schema in the sandbox workspace
   # and smoke-tested there (DDL, pipelines and jobs, dashboards, apps, data checks, determinism); everything is deleted
   # afterwards, whatever the result. It runs before the merge, so a failing run blocks the pull request.
+  # Speed: determinism is opt-in (workflow input, default off), each job/pipeline run must finish within
+  # SMOKE_TIME_LIMIT_SECONDS (15 min, fail fast), and changed asset folders validate in parallel (each in its own
+  # throwaway schema, so there is no shared state).
   validate:
     needs: checks
     if: github.event_name == 'pull_request' && needs.checks.outputs.any == 'true'
@@ -117,10 +123,17 @@ jobs:
           ASSETS: ${{ needs.checks.outputs.assets }}
           DATABRICKS_CLIENT_ID: ${{ inputs.sandbox_client_id }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DBX_SANDBOX_SP_CLIENT_SECRET }}
+          SMOKE_CHECK_DETERMINISM: ${{ inputs.determinism && '1' || '' }}
+          SMOKE_TIME_LIMIT_SECONDS: '900'   # fail fast: a stuck job/pipeline run fails the gate in 15 min, not 30
         run: |
           fail=0
-          for d in $ASSETS; do
-            python platform/smoke/run_sandbox_validation.py "$d" || fail=1
+          pids=()
+          for d in $ASSETS; do   # parallel: every asset deploys into its own throwaway schema, no shared state
+            python platform/smoke/run_sandbox_validation.py "$d" &
+            pids+=($!)
+          done
+          for p in "${pids[@]}"; do
+            wait "$p" || fail=1
           done
           exit $fail
 
